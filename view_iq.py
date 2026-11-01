@@ -190,6 +190,13 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         for segment in spectrum.slices:
             baseline[segment] = noise_methods.running_median(psd[segment], step_hz)
     startup.end("Расчет скользящей медианы")
+    # Нормализация полки шума: вычитаем локальный медианный фон и добавляем
+    # единый опорный уровень. Полка становится ровной; SNR сигналов сохраняется.
+    _noise_ref = float(np.median(baseline))
+    psd = (np.asarray(psd, dtype=np.float64) - baseline + _noise_ref).astype(np.float32)
+    baseline = np.full_like(psd, _noise_ref)
+    if spectrum is not None:
+        spectrum.power_db = psd
     fig.spectrum_display = SpectrumDisplay(ax, freq, psd, baseline)
     median_line = fig.spectrum_display.median_line
     median_line.set_visible(settings["show_median"])
@@ -314,8 +321,8 @@ def main():
         else:
             startup.begin("Загрузка и склейка полного прохода")
             spectrum = load_sweep(args.directory, METADATA_DIRECTORY, args.manifest,
-                                  args.recompute, startup.message, blend=False)
-            if not args.no_calibration:
+                                  args.recompute, startup.message, blend=not args.raw_stitch)
+            if not args.no_calibration and not spectrum.blended:
                 from nf_calibration import apply_matching_calibration
                 try:
                     calibration_path = apply_matching_calibration(spectrum)
