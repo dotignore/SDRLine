@@ -1,0 +1,40 @@
+{
+  "signal_bandwidths_khz": [
+    {
+      "width_khz": 6.25,
+      "min_percent": 80,
+      "max_percent": 100
+    },
+    {
+      "width_khz": 12.5,
+      "min_percent": 80,
+      "max_percent": 100
+    },
+    {
+      "width_khz": 25,
+      "min_percent": 80,
+      "max_percent": 100
+    }
+  ],
+  "spectrum_height_ratio": 0.261137,
+  "table_font_size": 8,
+  "peak_label_font_size": 8,
+  "axis_font_size": 9,
+  "control_font_size": 9,
+  "font_family": "DejaVu Sans",
+  "show_peak_labels": false,
+  "show_median": true,
+  "show_signal_fill": false,
+  "show_signal_table": true,
+  "display_band": {
+    "enabled": true,
+    "from_mhz": 70.0,
+    "to_mhz": 1000.0
+  },
+  "show_parameters": {
+    "frequency": true,
+    "snr": true,
+    "in_band_percent": true,
+    "signal_width": true
+  }
+}

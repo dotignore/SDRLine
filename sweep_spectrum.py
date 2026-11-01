@@ -1,0 +1,204 @@
+﻿"""Load one complete sweep; never mix recordings from different acquisitions."""
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import hashlib
+import os
+import numpy as np
+from scipy import signal
+
+@dataclass
+class SweepSpectrum:
+    frequency_mhz: np.ndarray
+    power_db: np.ndarray
+    step_hz: float
+    slices: tuple
+    manifest: Path
+    header: dict
+    segments: tuple
+    blended: bool = False
+
+
+def read_manifest(path):
+    rows = [json.loads(line) for line in Path(path).read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+    if not rows or rows[0].get('type') != 'sweep' or rows[-1].get('type') != 'summary':
+        raise ValueError(f'Incomplete manifest: {path}')
+    header, summary = rows[0], rows[-1]
+    receivers = [row for row in rows if row.get('type') == 'receiver']
+    if len(receivers) > 1:
+        raise ValueError(f'Duplicate receiver metadata: {path}')
+    if receivers:
+        header = {**header, 'device_serial': receivers[0].get('serial'),
+                  'rx_channel_index': receivers[0].get('rx_channel_index')}
+    segments = tuple(row for row in rows if row.get('type') == 'segment')
+    if not summary.get('success') or not summary.get('complete'):
+        raise ValueError(f'Sweep is not complete: {path}')
+    if len(segments) != header['planned_segments'] or len(segments) != summary['completed_segments']:
+        raise ValueError(f'Wrong segment count: {path}')
+    edge = header['start_hz']
+    for index, row in enumerate(segments, 1):
+        if row['index'] != index or row['start_hz'] != edge or row['stop_hz'] <= edge:
+            raise ValueError(f'Gap, overlap or wrong segment order: {path}')
+        edge = row['stop_hz']
+    if edge != header['stop_hz']:
+        raise ValueError(f'Missing end of sweep: {path}')
+    return header, segments
+
+
+def select_sweep(data_directory, metadata_directory, manifest=None, progress=None):
+    data_directory = Path(data_directory).resolve()
+    paths = [Path(manifest)] if manifest else sorted(Path(metadata_directory).glob('*.manifest.jsonl'), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    if not paths:
+        raise ValueError(f'No sweep manifests in {metadata_directory}')
+    reasons = []
+    for path in paths:
+        try:
+            header, segments = read_manifest(path)
+            root = Path(header.get('data_directory', data_directory)).resolve()
+            if manifest is None and root != data_directory:
+                raise ValueError('different data directory')
+            for row in segments:
+                name = row.get('iq_file')
+                if not name or Path(name).name != name:
+                    raise ValueError('missing or invalid IQ filename')
+                raw = root / name
+                if raw.stat().st_size != row['samples'] * 4:
+                    raise ValueError(f'Wrong IQ size: {raw}')
+            return path.resolve(), root, header, segments
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if manifest:
+                raise ValueError(f'Cannot use sweep {path}: {exc}') from exc
+            reasons.append(str(exc))
+            if progress:
+                progress(f'Skip {path.name}: {exc}')
+    raise ValueError('No complete sweep with all IQ files: ' + '; '.join(reasons[:3]))
+
+
+def _full_iq_psd(root, header, row):
+    iq_raw = np.fromfile(root / row['iq_file'], dtype='<i2').reshape(-1, 2)
+    iq = np.empty(len(iq_raw), dtype=np.complex64)
+    iq.real = iq_raw[:, 0] / 2048.0
+    iq.imag = iq_raw[:, 1] / 2048.0
+    frequencies, power = signal.welch(iq, fs=header['sample_rate_hz'], window='hann',
+        nperseg=header['fft_size'], noverlap=header['fft_size']-header['fft_hop'],
+        detrend=False, return_onesided=False, scaling='density', average='mean')
+    return np.fft.fftshift(frequencies), np.fft.fftshift(power)
+
+
+def _segment_psd(root, header, row, recompute, native=None):
+    grid = header['grid_hz']
+    bins = (row['stop_hz'] - row['start_hz']) // grid
+    if bins != row['psd_bins'] or bins * grid != row['stop_hz'] - row['start_hz']:
+        raise ValueError('RF boundaries are not on the common grid')
+    raw = root / row['iq_file']
+    cache = root / row['psd_file']
+    if not recompute and cache.is_file() and cache.stat().st_size == bins * 4 and cache.stat().st_mtime_ns >= raw.stat().st_mtime_ns:
+        psd = np.fromfile(cache, dtype='<f4')
+        if np.isfinite(psd).all():
+            return psd, 'PSD'
+    frequencies, power = _full_iq_psd(root, header, row) if native is None else native
+    target = row['start_hz'] + (np.arange(bins) + .5) * grid - row['center_hz']
+    return (10*np.log10(np.maximum(np.interp(target, frequencies, power), 1e-30))).astype(np.float32), 'FFT -> crop'
+
+
+def overlap_windows(header, segments):
+    """Symmetric transitions around actual seams, inside both analogue passbands."""
+    usable = min(header['sample_rate_hz'], header.get('analog_bandwidth_hz', header['sample_rate_hz']))
+    windows = []
+    for index, (left, right) in enumerate(zip(segments, segments[1:])):
+        seam = left['stop_hz']
+        lower = max(left['center_hz']-usable/2, right['center_hz']-usable/2)
+        upper = min(left['center_hz']+usable/2, right['center_hz']+usable/2)
+        half = min(seam-lower, upper-seam, 3_000_000,
+                   (left['stop_hz']-left['start_hz'])/2,
+                   (right['stop_hz']-right['start_hz'])/2)
+        if half > header['grid_hz']:
+            windows.append((index, seam-half, seam+half))
+    return windows
+
+
+def blend_overlaps(frequency_hz, psd_db, offsets_hz, linear_power, segments, windows):
+    """Raised-cosine power weights: bounded, sum to one, no invented gain offsets."""
+    for index, lower, upper in windows:
+        first, stop = np.searchsorted(frequency_hz, [lower, upper])
+        target = frequency_hz[first:stop]
+        if not len(target):
+            continue
+        left = np.interp(target-segments[index]['center_hz'], offsets_hz, linear_power[index])
+        right = np.interp(target-segments[index+1]['center_hz'], offsets_hz, linear_power[index+1])
+        weight = .5-.5*np.cos(np.pi*(target-lower)/(upper-lower))
+        psd_db[first:stop] = 10*np.log10(np.maximum(left*(1-weight)+right*weight, 1e-30))
+
+
+def _overlap_spectra(root, header, segments, path, recompute, progress):
+    fingerprint = hashlib.sha256(json.dumps([
+        1, header['sample_rate_hz'], header['fft_size'], header['fft_hop'],
+        [(row['iq_file'], row['center_hz'], (root/row['iq_file']).stat().st_size,
+          (root/row['iq_file']).stat().st_mtime_ns) for row in segments]
+    ]).encode()).hexdigest()
+    cache = path.with_name(path.name.replace('.manifest.jsonl', '.overlap_psd.npz'))
+    if not recompute:
+        try:
+            with np.load(cache, allow_pickle=False) as stored:
+                offsets, power = stored['offsets'], stored['power']
+                if (str(stored['fingerprint']) == fingerprint and
+                    offsets.shape == (header['fft_size'],) and
+                    np.isfinite(offsets).all() and np.all(np.diff(offsets) > 0) and
+                    power.shape == (len(segments), header['fft_size']) and
+                    np.isfinite(power).all() and (power >= 0).all()):
+                    if progress:
+                        progress(f'Overlap FFT cache: {cache.name}')
+                    return offsets, power
+        except (OSError, ValueError, KeyError):
+            pass
+    power = np.empty((len(segments), header['fft_size']), dtype=np.float32)
+    for index, row in enumerate(segments):
+        offsets, power[index] = _full_iq_psd(root, header, row)
+        if progress and (index == 0 or (index+1) % 10 == 0 or index+1 == len(segments)):
+            progress(f'Overlap FFT from IQ: {index+1}/{len(segments)}')
+    try:
+        temporary = cache.with_suffix(f'.{os.getpid()}.tmp')
+        with temporary.open('wb') as stream:
+            np.savez(stream, offsets=offsets, power=power, fingerprint=fingerprint)
+        temporary.replace(cache)
+    except OSError as exc:
+        if progress:
+            progress(f'Cannot cache overlap FFT: {exc}')
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return offsets, power
+
+
+def load_sweep(data_directory, metadata_directory, manifest=None, recompute=False, progress=None, blend=True):
+    path, root, header, segments = select_sweep(data_directory, metadata_directory, manifest, progress)
+    step = int(header['grid_hz'])
+    if step <= 0 or header['psd_dtype'] != 'float32_le' or header['psd_unit'] != 'dBFS/Hz':
+        raise ValueError('Unsupported spectrum grid or format')
+    total = (header['stop_hz']-header['start_hz']) // step
+    psd = np.empty(total, dtype=np.float32)
+    slices, offset = [], 0
+    if progress:
+        progress(f'Sweep: {path.name}; {len(segments)} blocks; {header["start_hz"]/1e6:g}..{header["stop_hz"]/1e6:g} MHz')
+    windows = overlap_windows(header, segments) if blend else []
+    if windows:
+        offsets, linear_power = _overlap_spectra(root, header, segments, path, recompute, progress)
+    for index, row in enumerate(segments):
+        native = (offsets, linear_power[index]) if windows else None
+        values, source = _segment_psd(root, header, row, recompute, native)
+        stop = offset + len(values)
+        psd[offset:stop] = values
+        slices.append(slice(offset, stop))
+        offset = stop
+        if progress and (row['index'] == 1 or row['index'] % 10 == 0 or row['index'] == len(segments)):
+            progress(f'Block {row["index"]}/{len(segments)}: {row["start_hz"]/1e6:g}..{row["stop_hz"]/1e6:g} MHz; {source}')
+    if offset != total:
+        raise ValueError('Stitched spectrum has wrong length')
+    frequency_hz = header['start_hz'] + (np.arange(total, dtype=np.float64)+.5)*step
+    if windows:
+        blend_overlaps(frequency_hz, psd, offsets, linear_power, segments, windows)
+        if progress:
+            progress(f'Blended {len(windows)} seams using real IQ overlap, up to 6 MHz per seam; original power outside overlaps retained')
+    return SweepSpectrum(frequency_hz/1e6, psd, step, tuple(slices), path, header, segments, bool(windows))
