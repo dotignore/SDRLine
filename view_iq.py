@@ -190,13 +190,30 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         for segment in spectrum.slices:
             baseline[segment] = noise_methods.running_median(psd[segment], step_hz)
     startup.end("Расчет скользящей медианы")
-    # Нормализация полки шума: вычитаем локальный медианный фон и добавляем
-    # единый опорный уровень. Полка становится ровной; SNR сигналов сохраняется.
-    _noise_ref = float(np.median(baseline))
-    psd = (np.asarray(psd, dtype=np.float64) - baseline + _noise_ref).astype(np.float32)
+    # Нормализация полки шума — двухпроходная:
+    # 1й проход: 30 МГц окно, 10-й перцентиль — устойчив к сигналам шириной до ~27 МГц
+    #            (DVB-T 8 МГц, LTE 20 МГц, полосы связи 2–5 МГц).
+    # 2й проход: 2 МГц running_median по очищенному спектру → точный фон.
+    # Ограничение noise_ref: спектр не опускается ниже полки шума.
+    from scipy.ndimage import percentile_filter as _pf
+    startup.begin("Нормализация полки шума (30 МГц + 2 МГц)")
+    _psd64 = np.asarray(psd, dtype=np.float64)
+    _mask_w = max(3, int(round(30_000_000 / step_hz)) | 1)
+    _robust_floor = _pf(_psd64, percentile=10, size=_mask_w, mode='nearest')
+    _mask_signal = _psd64 > _robust_floor + 6.0
+    _idx = np.arange(len(_psd64))
+    _good = ~_mask_signal
+    _psd_clean = (np.interp(_idx, _idx[_good], _psd64[_good])
+                  if _good.sum() > 10 else _robust_floor)
+    _norm_baseline = noise_methods.running_median(_psd_clean, step_hz)
+    _noise_ref = float(np.median(_norm_baseline))
+    psd = (_psd64 - _norm_baseline + _noise_ref).astype(np.float32)
+    psd = np.maximum(psd, _noise_ref).astype(np.float32)
     baseline = np.full_like(psd, _noise_ref)
     if spectrum is not None:
         spectrum.power_db = psd
+    startup.end("Нормализация полки шума (30 МГц + 2 МГц)",
+                f"фон {_noise_ref:.1f} dBFS/Hz; маскировано {_mask_signal.sum():,}")
     fig.spectrum_display = SpectrumDisplay(ax, freq, psd, baseline)
     median_line = fig.spectrum_display.median_line
     median_line.set_visible(settings["show_median"])
