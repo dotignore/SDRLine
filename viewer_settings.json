@@ -22,9 +22,9 @@
   "axis_font_size": 9,
   "control_font_size": 9,
   "font_family": "DejaVu Sans",
-  "show_peak_labels": true,
+  "show_peak_labels": false,
   "show_median": true,
-  "show_signal_fill": true,
+  "show_signal_fill": false,
   "show_signal_table": true,
   "display_band": {
     "enabled": true,

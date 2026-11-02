@@ -11,9 +11,27 @@ import numpy as np
 
 import view_iq
 from viewer_config import load_settings
+from sweep_spectrum import SweepSpectrum
 
 
 class DisplayBandTests(unittest.TestCase):
+    def test_wide_signal_is_not_subtracted_from_spectrum(self):
+        frequency = np.linspace(500, 550, 5001)
+        power = np.full(frequency.size, -115.0)
+        power[3000:3800] = -105.0
+        original = power.copy()
+        sweep = SweepSpectrum(frequency, power, 10_000, (slice(0, len(power)),),
+                              Path('test.manifest.jsonl'),
+                              {'start_hz': 500_000_000, 'stop_hz': 550_000_000}, ())
+        with patch.object(view_iq, 'save_signal_report'), \
+             patch.object(view_iq, 'detect_peaks', return_value=[]):
+            fig = view_iq.create_figure(None, spectrum=sweep)
+        self.addCleanup(plt.close, fig)
+        np.testing.assert_array_equal(fig.spectrum_display.power, original)
+        np.testing.assert_array_equal(sweep.power_db, original)
+        self.assertGreater(np.median(fig.spectrum_display.power[3200:3600]),
+                           np.median(fig.spectrum_display.power[500:1000]) + 9)
+
     def test_configured_limits_reach_plot_and_navigation(self):
         frequency = np.linspace(400, 460, 128)
         power = np.full(128, -100.0)
