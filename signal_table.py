@@ -40,6 +40,23 @@ class SignalTable:
         self.scroll_connection = figure.canvas.mpl_connect("scroll_event", self._on_scroll)
         self.click_connection = figure.canvas.mpl_connect("button_press_event", self._on_click)
 
+    def set_peaks(self, peaks):
+        """Заменить набор сигналов и перерисовать таблицу (после перепоиска)."""
+        self.enabled = self.enabled and any(self.show_parameters.values())
+        self.peaks = sorted(peaks, key=lambda p: p.frequency_mhz)
+        self.first_row = 0
+        self.maximum_first_row = max(0, len(self.peaks) - self.rows_per_page)
+        self.slider.valmax = max(1, self.maximum_first_row)
+        self.slider_axes.set_ylim(0, self.slider.valmax)
+        self.slider.eventson = False
+        try:
+            self.slider.set_val(self.maximum_first_row)
+        finally:
+            self.slider.eventson = True
+        self.slider_axes.set_visible(self.enabled and self.maximum_first_row > 0)
+        self._render()
+        self.axes.set_visible(self.enabled)
+
     def _on_click(self, event):
         if event.inaxes is not self.axes or event.button != 1 or self.table is None or self.on_select is None:
             return
@@ -97,10 +114,10 @@ class SignalTable:
         rows = []
         for peak in self.visible_peaks:
             percentages = [peak.band_percentages.get(width) for width in self.bandwidths_khz]
+            width = peak.measured_width_khz
             rows.append([f"{peak.frequency_mhz:.6f}", f"{peak.snr_db:.2f}",
                          *[f"{percent:.1f}" if percent is not None else "—" for percent in percentages],
-                         f"{peak.signal_width_khz:g}".replace(".", ",")
-                         if peak.signal_width_khz is not None else "—"])
+                         f"{width:.1f}".replace(".", ",") if width is not None else "—"])
         if not self.peaks:
             rows = [["Сигналы не найдены", *["—"] * (len(self.bandwidths_khz) + 2)]]
         headers = ["Частота, МГц", "SNR, дБ",

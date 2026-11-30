@@ -75,7 +75,11 @@ class PanelLayout:
             width = 0.91 / len(controls)
             control.set_position((0.07 + i * width, divider - checkbox_height - 12 / pixel_height,
                                   width, checkbox_height))
-        table_top = divider - checkbox_height - 20 / pixel_height
+        # Без нижних контролов таблица поднимается выше, но не под сам разделитель:
+        # оставляем зазор ниже его нижнего края, иначе ручка-грип налезает на шапку.
+        reserve = ((checkbox_height + 20 / pixel_height) if controls
+                   else separator_height / 2 + 14 / pixel_height)
+        table_top = divider - reserve
         self.signal_table.set_layout(bottom, max(0.03, table_top - bottom))
 
     def on_press(self, event):

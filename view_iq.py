@@ -49,10 +49,11 @@ startup.begin("Импорт модулей интерфейса и обрабо�
 import noise_methods
 from spectrum_navigation import SpectrumNavigation
 from signal_peaks import detect_peaks
+from signatures import classify_peaks
 from signal_table import SignalTable
 from panel_layout import PanelLayout
 from peak_labels import PeakLabels
-from viewer_config import load_settings
+from viewer_config import load_settings, DEFAULTS
 from signal_fill import create_signal_fills
 from sweep_spectrum import load_sweep
 from spectrum_display import SpectrumDisplay
@@ -76,10 +77,18 @@ ZOOM_FACTOR = 1.25
 PEAK_SIDE_OFFSET_KHZ = 6.25  # кГц с каждой стороны, полная ширина 12.5 кГц
 PEAK_MIN_PROMINENCE_DB = 1.0  # Подавление мелкой ряби; 0 = все локальные максимумы
 PEAK_MIN_ABOVE_NOISE_DB = 3.0  # Строго SNR > 3 дБ относительно медианного фона
+PEAK_MERGE_ABOVE_NOISE_DB = 0.5  # Запасной дефолт; фактически берётся из настроек
 SIGNAL_TABLE_VISIBLE_ROWS = 8
 DEFAULT_SPECTRUM_HEIGHT_RATIO = 0.20  # Верх 20%, низ 80%; затем читается JSON
 VIEWER_SETTINGS_FILE = Path(__file__).resolve().with_name("viewer_settings.json")
 PEAK_COLOR = "#83e6b7"
+UNMATCHED_COLOR = "#7c8794"  # серая штриховка для сигналов, не прошедших сигнатуру
+
+
+def vline_segments(peaks, noise_db):
+    """Вертикальная линия у каждого сигнала: от полки шума до пика."""
+    return [[(p.frequency_mhz, float(noise_db[p.index])), (p.frequency_mhz, p.power_db)]
+            for p in peaks]
 
 
 def read_iq(path):
@@ -134,7 +143,6 @@ def save_signal_report(spectrum, peaks, widths):
 
 def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     import matplotlib.pyplot as plt
-    from matplotlib.widgets import CheckButtons
 
     if spectrum is None:
         freq, psd = calculate_spectrum(iq)
@@ -214,23 +222,48 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         spectrum.power_db = psd
     startup.end("Нормализация полки шума (30 МГц + 2 МГц)",
                 f"фон {_noise_ref:.1f} dBFS/Hz; маскировано {_mask_signal.sum():,}")
-    fig.spectrum_display = SpectrumDisplay(ax, freq, psd, baseline)
+    # Все параметры детекции берутся из настроек (редактируются в окне «Настройки»).
+    def detect_params():
+        threshold = float(settings["detection_threshold_db"])
+        merge = min(float(settings["merge_above_noise_db"]), threshold)
+        settings["merge_above_noise_db"] = merge
+        return dict(side_offset_khz=float(settings["peak_side_offset_khz"]),
+                    minimum_prominence_db=float(settings["peak_min_prominence_db"]),
+                    minimum_above_noise_db=threshold,
+                    merge_above_noise_db=merge,
+                    minimum_width_khz=max(0.0, float(settings["minimum_signal_width_khz"])),
+                    bandwidth_rules=settings["signal_band_rules"])
+    params = detect_params()
+    fig.spectrum_display = SpectrumDisplay(ax, freq, psd, baseline,
+                                           threshold_db=params["minimum_above_noise_db"],
+                                           merge_db=params["merge_above_noise_db"])
     median_line = fig.spectrum_display.median_line
     median_line.set_visible(settings["show_median"])
+    threshold_line = fig.spectrum_display.threshold_line
+    threshold_line.set_visible(settings["show_threshold"])
+    merge_line = fig.spectrum_display.merge_line
+    merge_line.set_visible(settings["show_merge"])
     startup.begin("Поиск пиков, проценты мощности и выбор ширины")
-    peaks = detect_peaks(freq, psd, baseline, side_offset_khz=PEAK_SIDE_OFFSET_KHZ,
-                         minimum_prominence_db=PEAK_MIN_PROMINENCE_DB,
-                         minimum_above_noise_db=PEAK_MIN_ABOVE_NOISE_DB,
-                         bandwidth_rules=settings["signal_band_rules"])
-    startup.end("Поиск пиков, проценты мощности и выбор ширины", f"найдено сигналов: {len(peaks)}")
+    all_peaks = detect_peaks(freq, psd, baseline, **params)
+    flags = classify_peaks(all_peaks, freq, psd, baseline, settings["signatures"])
+    peaks = [p for p, ok in zip(all_peaks, flags) if ok]        # прошедшие сигнатуру
+    unmatched = [p for p, ok in zip(all_peaks, flags) if not ok]  # не прошедшие
+    startup.end("Поиск пиков, проценты мощности и выбор ширины",
+                f"найдено {len(all_peaks)}; помечено {len(peaks)}, серых {len(unmatched)}")
     if spectrum is not None:
         save_signal_report(spectrum, peaks, settings["signal_bandwidths_khz"])
     startup.begin("Создание маркеров, заливки и подписей")
-    ax.scatter([p.frequency_mhz for p in peaks], [p.power_db for p in peaks],
+    from matplotlib.collections import LineCollection
+    signal_markers = ax.scatter([p.frequency_mhz for p in peaks], [p.power_db for p in peaks],
                marker="v", s=28, color=PEAK_COLOR, zorder=4)
-    signal_bands = create_signal_fills(ax, freq, psd, baseline, peaks,
-                                       color=PEAK_COLOR,
-                                       visible=settings["show_signal_fill"])
+    signal_vlines = LineCollection(vline_segments(peaks, baseline), colors=PEAK_COLOR,
+                                   linewidths=0.6, alpha=0.5, zorder=3)
+    ax.add_collection(signal_vlines, autolim=False)
+    fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, peaks,
+                                                 color=PEAK_COLOR, visible=settings["show_signal_fill"])
+    fig.signal_fills_grey = create_signal_fills(ax, freq, psd, baseline, unmatched,
+                                                color=UNMATCHED_COLOR, visible=settings["show_signal_fill"])
+    fig.signal_bands = [*fig.signal_fills_green, *fig.signal_fills_grey]
     peak_labels = PeakLabels(ax, peaks, font_size=settings["peak_label_font_size"],
                               color=PEAK_COLOR, background=BACKGROUND_COLOR,
                               show_parameters=settings["show_parameters"],
@@ -238,40 +271,129 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     peak_labels.set_visible(settings["show_peak_labels"])
     ax.add_artist(peak_labels)
     startup.end("Создание маркеров, заливки и подписей")
-    startup.begin("Создание чекбоксов")
-    control_axes, control_widgets = [], []
-    definitions = [("Скользящая медиана", "show_median", "#ffac5b"),
-                   ("Подписи сигналов", "show_peak_labels", PEAK_COLOR),
-                   ("Заливка сигналов", "show_signal_fill", PEAK_COLOR)]
-    for label, setting_name, color in definitions:
-        checkbox_axes = fig.add_axes((0.07, 0.365, 0.30, 0.045))
-        checkbox_axes.set_facecolor(BACKGROUND_COLOR)
-        checkbox_axes.set_frame_on(False)
-        checkboxes = CheckButtons(checkbox_axes, [label], [settings[setting_name]],
-                                  frame_props={"edgecolor": [color],
-                                               "facecolor": [PLOT_BACKGROUND_COLOR]},
-                                  check_props={"facecolor": [color]})
-        checkboxes.labels[0].set_color(color)
-        checkboxes.labels[0].set_fontsize(settings["control_font_size"])
-        checkboxes.labels[0].set_fontfamily(settings["font_family"])
+    # Переключатели линий/подписей/заливки перенесены в правую панель настроек.
+    control_axes, control_widgets, checkbox_by_key = [], [], {}
 
-        def toggle(_, widget=checkboxes, key=setting_name):
-            active = widget.get_status()[0]
-            if key == "show_median":
-                median_line.set_visible(active)
-            elif key == "show_peak_labels":
-                peak_labels.set_visible(active)
-            elif key == "show_signal_fill":
-                for band in signal_bands:
-                    band.set_visible(active)
-            settings[key] = active
-            fig.panel_layout.set_setting(key, active)
-            fig.canvas.draw_idle()
+    def draw_signature_bands():
+        """Полупрозрачная полоса сверху спектра (≈5 дБ) с названием каждого диапазона."""
+        from matplotlib.patches import Rectangle
+        from matplotlib import patheffects
+        for artist in getattr(fig, "signature_bands", []):
+            try:
+                artist.remove()
+            except Exception:  # noqa: BLE001 — удаление полос не должно ронять отрисовку
+                pass
+        y_bottom, y_top = ax.get_ylim()
+        height = min(5.0, max(0.1, y_top - y_bottom))
+        artists = []
+        for rng in settings["signatures"]:
+            color = rng.get("color", "#f4b559")
+            rect = Rectangle((rng["from_mhz"], y_top - height),
+                             rng["to_mhz"] - rng["from_mhz"], height,
+                             facecolor=color, edgecolor="none", alpha=0.35,
+                             zorder=1.5, clip_on=True)
+            ax.add_patch(rect)
+            artists.append(rect)
+            name = str(rng.get("name", "")).strip()
+            if name:
+                label = ax.text(rng["from_mhz"], y_top, " " + name, ha="left", va="top",
+                                fontsize=7, color="#eef3f8", fontweight="bold",
+                                zorder=4, clip_on=True)
+                label.set_path_effects([patheffects.withStroke(linewidth=2.2,
+                                                               foreground="#0d141c")])
+                artists.append(label)
+        fig.signature_bands = artists
 
-        checkboxes.on_clicked(toggle)
-        control_axes.append(checkbox_axes)
-        control_widgets.append(checkboxes)
-    startup.end("Создание чекбоксов")
+    fig.signature_bands = []
+    draw_signature_bands()
+
+    def refresh_signals():
+        """Перепоиск + сопоставление сигнатур и обновление панели (онлайн)."""
+        found = detect_peaks(freq, psd, baseline, **detect_params())
+        ok = classify_peaks(found, freq, psd, baseline, settings["signatures"])
+        matched = [p for p, m in zip(found, ok) if m]
+        grey = [p for p, m in zip(found, ok) if not m]
+        visible_fill = settings["show_signal_fill"]
+        signal_markers.set_offsets([[p.frequency_mhz, p.power_db] for p in matched]
+                                   if matched else np.empty((0, 2)))
+        signal_vlines.set_segments(vline_segments(matched, baseline))
+        for band in fig.signal_bands:
+            band.remove()
+        fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, matched,
+                                                     color=PEAK_COLOR, visible=visible_fill)
+        fig.signal_fills_grey = create_signal_fills(ax, freq, psd, baseline, grey,
+                                                    color=UNMATCHED_COLOR, visible=visible_fill)
+        fig.signal_bands = [*fig.signal_fills_green, *fig.signal_fills_grey]
+        draw_signature_bands()  # обновить верхние полосы участков (диапазон/цвет)
+        peak_labels.peaks = matched
+        peak_labels.stale = True
+        fig.signal_table.set_peaks(matched)
+        fig.spectrum_display.merge_db = settings["merge_above_noise_db"]
+        fig.spectrum_display.threshold_db = settings["detection_threshold_db"]
+        fig.spectrum_display.update()
+        fig.signal_peaks = matched
+        if spectrum is not None:
+            save_signal_report(spectrum, matched, settings["signal_bandwidths_khz"])
+
+    def apply_all():
+        """Онлайн-применение всех настроек: детекция, видимость, шрифты, полоса."""
+        from matplotlib.font_manager import FontProperties
+        # Шрифты и показываемые параметры.
+        try:
+            peak_labels.font = FontProperties(size=settings["peak_label_font_size"],
+                                              family=settings["font_family"])
+            peak_labels.show_parameters = settings["show_parameters"]
+            ax.tick_params(labelsize=settings["axis_font_size"])
+            ax.xaxis.label.set_size(settings["axis_font_size"])
+            ax.yaxis.label.set_size(settings["axis_font_size"])
+            for widget in control_widgets:
+                for lab in (getattr(widget, "labels", None) or
+                            ([widget.label] if hasattr(widget, "label") else [])):
+                    lab.set_fontsize(settings["control_font_size"])
+                    lab.set_fontfamily(settings["font_family"])
+        except Exception as exc:  # noqa: BLE001 — шрифт не должен ронять применение
+            startup.message(f"Шрифты: {exc}")
+        fig.signal_table.font_size = settings["table_font_size"]
+        fig.signal_table.font_family = settings["font_family"]
+        fig.signal_table.show_parameters = settings["show_parameters"]
+        fig.signal_table.enabled = bool(settings["show_signal_table"])
+        # Видимость линий и подписей.
+        median_line.set_visible(settings["show_median"])
+        threshold_line.set_visible(settings["show_threshold"])
+        merge_line.set_visible(settings["show_merge"])
+        peak_labels.set_visible(settings["show_peak_labels"])
+        # Полоса показа.
+        band = settings["display_band"]
+        if band["enabled"] and 0 <= band["from_mhz"] < band["to_mhz"]:
+            ax.set_xlim(band["from_mhz"], band["to_mhz"])
+        elif not band["enabled"]:
+            ax.set_xlim(freq[0], freq[-1])
+        refresh_signals()  # перепоиск + обновление маркеров/заливки/таблицы/линий
+        # Синхронизация галочек с настройками (после «Сброса»).
+        for key, widget in checkbox_by_key.items():
+            if widget.get_status()[0] != bool(settings[key]):
+                widget.eventson = False
+                try:
+                    widget.set_active(0)
+                finally:
+                    widget.eventson = True
+        fig.canvas.draw_idle()
+
+    def save_settings_keys(keys):
+        for key in keys:
+            fig.panel_layout.set_setting(key, settings[key])
+
+    def on_settings_change(key, value):
+        if key is None:  # Сброс к значениям по умолчанию.
+            from settings_panel import reset_values
+            reset_values(settings)
+            save_settings_keys([k for k in DEFAULTS
+                                if k not in ("signal_bandwidths_khz", "spectrum_height_ratio")])
+        else:
+            save_settings_keys([key.split(".")[0]])
+        apply_all()
+
+    fig.apply_settings = on_settings_change  # онлайн-применение (панель настроек / тесты)
 
     def coordinates(x, y):
         index = int(np.clip(np.searchsorted(freq, x), 0, len(freq) - 1))
@@ -282,7 +404,6 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     fig.iq_controls = tuple(control_widgets)
     fig.signal_peaks = peaks
     fig.sweep_spectrum = spectrum
-    fig.signal_bands = signal_bands
     startup.begin("Создание таблицы частот")
     fig.signal_table = SignalTable(
         fig, peaks, rows_per_page=SIGNAL_TABLE_VISIBLE_ROWS, font_size=settings["table_font_size"],
@@ -306,7 +427,32 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
 
     fig.signal_table.on_select = select_signal
     startup.end("Разделитель панелей и навигация мышью")
+    embed_settings_sidebar(fig, settings, on_settings_change)
     return fig
+
+
+def embed_settings_sidebar(fig, settings, on_change):
+    """Встроить панель всех настроек сбоку от графика прямо в главное окно (TkAgg)."""
+    if not hasattr(fig.canvas, "get_tk_widget"):
+        return False  # Не-Tk backend (например, Agg при --no-gui): панель не нужна.
+    try:
+        import tkinter as tk
+        from settings_panel import SettingsForm
+        from signature_editor import SignatureEditor
+        canvas_widget = fig.canvas.get_tk_widget()
+        container = canvas_widget.master
+        sidebar = tk.Frame(container, bg="#0d141c", width=450)
+        sidebar.pack_propagate(False)
+        canvas_widget.pack_forget()
+        sidebar.pack(side="right", fill="y")
+        canvas_widget.pack(side="left", fill="both", expand=True)
+        fig._settings_form = SettingsForm(sidebar, settings, on_change)
+        # Редактор сигнатур — в ту же прокручиваемую область, под полями настроек.
+        fig._signature_editor = SignatureEditor(fig._settings_form.body, settings, on_change)
+        return True
+    except Exception as exc:  # noqa: BLE001 — панель не должна мешать работе графика
+        startup.message(f"Встроенная панель настроек недоступна: {exc}")
+        return False
 
 
 def main():

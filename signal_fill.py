@@ -32,9 +32,12 @@ def create_signal_fills(axes, frequency_mhz, spectrum_db, noise_db, peaks,
     f, y, floor = [np.asarray(a) for a in (frequency_mhz, spectrum_db, noise_db)]
     for peak in peaks:
         if half_width_khz is None:
-            if peak.signal_width_khz is None:
+            width = peak.signal_width_khz
+            if width is None:  # не классифицирован — рисуем по реальной измеренной ширине
+                width = peak.measured_width_khz
+            if width is None:
                 continue
-            half_width = peak.signal_width_khz / 2
+            half_width = width / 2
         else:
             half_width = half_width_khz
         left = max(f[0], peak.frequency_mhz - half_width / 1000)

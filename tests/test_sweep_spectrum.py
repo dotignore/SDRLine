@@ -137,4 +137,39 @@ class SweepSpectrumTests(unittest.TestCase):
         self.assertEqual(axes.get_ylim(), original)
         self.assertIn(123, display.spectrum_line.get_xdata())
 
+    def test_dc_spike_is_blanked_by_interpolation(self):
+        from sweep_spectrum import blank_dc_spike
+        start, grid, center = 70_000_000, 1000, 70_005_500  # центр -> бин 5
+        psd = np.full(11, -100.0, dtype=np.float32)
+        psd[4:7] = 30.0  # DC-спайк на центре ±1 бин
+        blank_dc_spike(psd, start, grid, center)  # guard=2 -> бины 3..7
+        self.assertTrue(np.allclose(psd, -100.0))  # спайк срезан до уровня соседей
+
+    def test_dc_blank_skips_when_center_touches_segment_edge(self):
+        from sweep_spectrum import blank_dc_spike
+        psd = np.array([5., 5., 5., 5.], dtype=np.float32)  # центр -> бин 2, guard упирается в край
+        before = psd.copy()
+        blank_dc_spike(psd, 70_000_000, 1000, 70_002_000)
+        np.testing.assert_array_equal(psd, before)  # без надёжных соседей не трогаем
+
+    def test_overlap_rejects_narrowband_spur_but_keeps_broadband_gain_step(self):
+        offsets = np.arange(-10000., 10000.01, 10.)
+        floor0, floor1 = np.full(len(offsets), 1.0), np.full(len(offsets), 10.0)  # ступенька 10 дБ
+        spur = 1000.0 * np.exp(-0.5 * ((offsets - 5000) / 30.0) ** 2)  # узкий спур только в сегменте 0
+        # Реальный сигнал на РЧ 104500: в сегменте 0 это offset 4500, в сегменте 1 — offset -5500,
+        # с ОДИНАКОВОЙ амплитудой (так и выглядит настоящий сигнал в обоих тюнингах).
+        real0 = 1000.0 * np.exp(-0.5 * ((offsets - 4500) / 30.0) ** 2)
+        real1 = 1000.0 * np.exp(-0.5 * ((offsets + 5500) / 30.0) ** 2)
+        powers = np.stack([floor0 + spur + real0, floor1 + real1])
+        rows = [dict(center_hz=100_000.), dict(center_hz=110_000.)]  # шов на 105000
+        freq = np.arange(100_000., 110_000.01, 100.)
+        blended = np.zeros(len(freq))
+        blend_overlaps(freq, blended, offsets, powers, rows, [(0, 104_000., 106_000.)])
+        i_spur = int(np.searchsorted(freq, 105_000.))   # РЧ спура сегмента 0
+        i_real = int(np.searchsorted(freq, 104_500.))   # реальный сигнал в обоих
+        i_floor = int(np.searchsorted(freq, 105_500.))  # чистая полка в перекрытии
+        self.assertLess(blended[i_spur], 15.0)           # спур подавлен к полке другого куска (~10 дБ)
+        self.assertGreater(blended[i_real], 25.0)        # реальный сигнал сохранён (~30 дБ)
+        self.assertGreater(blended[i_floor], 5.0)        # полка не провалена ступенькой
+
 if __name__=='__main__':unittest.main()

@@ -6,6 +6,7 @@ import hashlib
 import os
 import numpy as np
 from scipy import signal
+from scipy.ndimage import median_filter
 
 @dataclass
 class SweepSpectrum:
@@ -74,6 +75,26 @@ def select_sweep(data_directory, metadata_directory, manifest=None, progress=Non
     raise ValueError('No complete sweep with all IQ files: ' + '; '.join(reasons[:3]))
 
 
+DC_GUARD_BINS = 2  # ± бинов сетки вокруг центра сегмента, где гасится DC-спайк гетеродина
+
+
+def blank_dc_spike(psd_db, start_hz, grid_hz, center_hz, guard_bins=DC_GUARD_BINS):
+    """Срезать DC-спайк (утечку гетеродина) в центре сегмента.
+
+    В zero-IF приёмнике центр каждого куска (baseband 0) содержит паразитный
+    всплеск утечки LO, не связанный с эфиром. Заменяем ±guard_bins бинов вокруг
+    центра линейной интерполяцией по соседям, чтобы он не помечался как сигнал.
+    Модифицирует массив на месте.
+    """
+    center_bin = int(round((center_hz - start_hz) / grid_hz - 0.5))
+    lo, hi = center_bin - guard_bins, center_bin + guard_bins
+    if lo - 1 < 0 or hi + 1 >= len(psd_db):
+        return  # Центр у самого края сегмента — нет надёжных соседей для интерполяции.
+    index = np.arange(lo, hi + 1)
+    psd_db[lo:hi + 1] = np.interp(index, [lo - 1, hi + 1],
+                                  [psd_db[lo - 1], psd_db[hi + 1]]).astype(psd_db.dtype)
+
+
 def _full_iq_psd(root, header, row):
     iq_raw = np.fromfile(root / row['iq_file'], dtype='<i2').reshape(-1, 2)
     iq = np.empty(len(iq_raw), dtype=np.complex64)
@@ -92,13 +113,18 @@ def _segment_psd(root, header, row, recompute, native=None):
         raise ValueError('RF boundaries are not on the common grid')
     raw = root / row['iq_file']
     cache = root / row['psd_file']
+    psd, source = None, None
     if not recompute and cache.is_file() and cache.stat().st_size == bins * 4 and cache.stat().st_mtime_ns >= raw.stat().st_mtime_ns:
-        psd = np.fromfile(cache, dtype='<f4')
-        if np.isfinite(psd).all():
-            return psd, 'PSD'
-    frequencies, power = _full_iq_psd(root, header, row) if native is None else native
-    target = row['start_hz'] + (np.arange(bins) + .5) * grid - row['center_hz']
-    return (10*np.log10(np.maximum(np.interp(target, frequencies, power), 1e-30))).astype(np.float32), 'FFT -> crop'
+        candidate = np.fromfile(cache, dtype='<f4')
+        if np.isfinite(candidate).all():
+            psd, source = candidate, 'PSD'
+    if psd is None:
+        frequencies, power = _full_iq_psd(root, header, row) if native is None else native
+        target = row['start_hz'] + (np.arange(bins) + .5) * grid - row['center_hz']
+        psd = (10*np.log10(np.maximum(np.interp(target, frequencies, power), 1e-30))).astype(np.float32)
+        source = 'FFT -> crop'
+    blank_dc_spike(psd, row['start_hz'], grid, row['center_hz'])
+    return psd, source
 
 
 def overlap_windows(header, segments):
@@ -117,8 +143,17 @@ def overlap_windows(header, segments):
     return windows
 
 
-def blend_overlaps(frequency_hz, psd_db, offsets_hz, linear_power, segments, windows):
-    """Raised-cosine power weights: bounded, sum to one, no invented gain offsets."""
+def blend_overlaps(frequency_hz, psd_db, offsets_hz, linear_power, segments, windows,
+                   spur_reject_db=6.0):
+    """Raised-cosine power weights: bounded, sum to one, no invented gain offsets.
+
+    В зоне перекрытия одну и ту же РЧ-частоту меряют два куска при разных настройках
+    гетеродина. Реальный сигнал виден в обоих примерно одинаково; зеркало/спур
+    привязан к LO и есть только в одном — там замеры расходятся. Где расхождение
+    больше spur_reject_db, берём меньший (чистый) замер и подавляем артефакт; где
+    замеры согласованы, сохраняем плавное смешивание и ровную полку шума.
+    spur_reject_db <= 0 отключает отбраковку (прежнее поведение).
+    """
     for index, lower, upper in windows:
         first, stop = np.searchsorted(frequency_hz, [lower, upper])
         target = frequency_hz[first:stop]
@@ -127,7 +162,17 @@ def blend_overlaps(frequency_hz, psd_db, offsets_hz, linear_power, segments, win
         left = np.interp(target-segments[index]['center_hz'], offsets_hz, linear_power[index])
         right = np.interp(target-segments[index+1]['center_hz'], offsets_hz, linear_power[index+1])
         weight = .5-.5*np.cos(np.pi*(target-lower)/(upper-lower))
-        psd_db[first:stop] = 10*np.log10(np.maximum(left*(1-weight)+right*weight, 1e-30))
+        combined = left*(1-weight)+right*weight
+        if spur_reject_db > 0 and len(target) >= 5:
+            # Спур/зеркало узкополосны: расхождение двух замеров локально всплескивает.
+            # Широкая разница усиления тюнингов даёт ПОСТОЯННОЕ расхождение — не спур.
+            # Поэтому сравниваем расхождение с его локальной медианой.
+            lower_env = np.minimum(left, right)
+            disagreement_db = 10*np.log10(np.maximum(left, right)/np.maximum(lower_env, 1e-30))
+            local = median_filter(disagreement_db, size=min(51, len(target)), mode='nearest')
+            spur = disagreement_db - local > spur_reject_db
+            combined = np.where(spur, lower_env, combined)
+        psd_db[first:stop] = 10*np.log10(np.maximum(combined, 1e-30))
 
 
 def _overlap_spectra(root, header, segments, path, recompute, progress):

@@ -16,7 +16,9 @@
       "max_percent": 100
     }
   ],
-  "spectrum_height_ratio": 0.170892,
+  "merge_above_noise_db": 0.5,
+  "minimum_signal_width_khz": 8.0,
+  "spectrum_height_ratio": 0.25689,
   "table_font_size": 8,
   "peak_label_font_size": 8,
   "axis_font_size": 9,
@@ -34,7 +36,40 @@
   "show_parameters": {
     "frequency": true,
     "snr": true,
-    "in_band_percent": true,
+    "in_band_percent": false,
     "signal_width": true
-  }
+  },
+  "show_threshold": true,
+  "show_merge": true,
+  "signatures": [
+    {
+      "name": "FM",
+      "from_mhz": 88.0,
+      "to_mhz": 100.0,
+      "color": "#00ff00",
+      "min_peak_db": 6.0,
+      "width_min_khz": 6.0,
+      "width_max_khz": 18.0,
+      "min_level_db": 3.0,
+      "max_level_db": null
+    }
+  ],
+  "signature_templates": [
+    {
+      "name": "\u041d\u043e\u0432\u044b\u0439 \u0434\u0438\u0430\u043f\u0430\u0437\u043e\u043d",
+      "min_peak_db": 6.0,
+      "width_min_khz": 1.0,
+      "width_max_khz": 25.0,
+      "min_level_db": 3.0,
+      "max_level_db": null
+    },
+    {
+      "name": "NFM 12,5 \u043a\u0413\u0446",
+      "min_peak_db": 6.0,
+      "width_min_khz": 6.0,
+      "width_max_khz": 18.0,
+      "min_level_db": 3.0,
+      "max_level_db": null
+    }
+  ]
 }
