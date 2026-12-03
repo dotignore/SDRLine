@@ -26,6 +26,8 @@ DEFAULTS = {
     "show_merge": False,
     "show_signal_fill": True,
     "show_signal_table": True,
+    "show_persistence": False,       # накопление по проходам (max-hold с раскраской)
+    "persistence_passes": 6,         # сколько последних проходов объединять
     "display_band": {"enabled": False, "from_mhz": 70.0, "to_mhz": 1000.0},
     "show_parameters": {"frequency": True, "snr": True, "in_band_percent": True,
                         "signal_width": True},
@@ -88,9 +90,12 @@ def load_settings(path):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 5 <= value <= 32:
                 settings[key] = value
         elif key in ("show_peak_labels", "show_signal_table", "show_median",
-                     "show_threshold", "show_merge", "show_signal_fill"):
+                     "show_threshold", "show_merge", "show_signal_fill", "show_persistence"):
             if isinstance(value, bool):
                 settings[key] = value
+        elif key == "persistence_passes":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= 50:
+                settings[key] = int(value)
         elif key == "font_family":
             if isinstance(value, str) and value.strip():
                 settings[key] = value

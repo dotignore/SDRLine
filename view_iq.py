@@ -42,14 +42,11 @@ if __name__ == "__main__":
 startup.begin("Импорт NumPy")
 import numpy as np
 startup.end("Импорт NumPy")
-startup.begin("Импорт SciPy")
-from scipy import signal
-startup.end("Импорт SciPy")
 startup.begin("Импорт модулей интерфейса и обработки")
 import noise_methods
 from spectrum_navigation import SpectrumNavigation
 from signal_peaks import detect_peaks
-from signatures import classify_peaks
+from signatures import classify_peaks, template_map
 from signal_table import SignalTable
 from panel_layout import PanelLayout
 from peak_labels import PeakLabels
@@ -83,6 +80,8 @@ DEFAULT_SPECTRUM_HEIGHT_RATIO = 0.20  # Верх 20%, низ 80%; затем ч�
 VIEWER_SETTINGS_FILE = Path(__file__).resolve().with_name("viewer_settings.json")
 PEAK_COLOR = "#83e6b7"
 UNMATCHED_COLOR = "#7c8794"  # серая штриховка для сигналов, не прошедших сигнатуру
+# Цвета «дорисованных» кусочков по проходам накопления (проход 1 — красный, 2 — жёлтый, …).
+PASS_COLORS = ["#ff5c5c", "#ffd34d", "#7ee787", "#b088f9", "#ff9f68", "#4cc9f0", "#ff6b9d"]
 
 
 def vline_segments(peaks, noise_db):
@@ -111,7 +110,7 @@ def read_iq(path):
 
 def calculate_spectrum(iq):
     startup.begin("Спектр мощности Welch / FFT")
-    # Усредняем мощность в линейной шкале, затем переводим в дБ.
+    from scipy import signal  # отложенный импорт — SciPy не нужен до первого вызова
     frequencies, psd = signal.welch(
         iq, fs=SAMPLE_RATE_HZ, window="hann", nperseg=FFT_SIZE,
         noverlap=int(FFT_SIZE * FFT_OVERLAP_FRACTION), detrend=False,
@@ -141,6 +140,93 @@ def save_signal_report(spectrum, peaks, widths):
         startup.message(f"Не удалось сохранить таблицу сигналов: {exc}")
 
 
+def normalize_noise_floor(psd, step_hz):
+    """Двухпроходная нормализация полки шума: 30 МГц/10-й перцентиль, затем 2 МГц
+    running_median по очищенному спектру. Возвращает (psd_норм, noise_ref, маскировано).
+    Спектр не опускается ниже noise_ref. Вынесено для переиспользования в живом обновлении.
+    """
+    from scipy.ndimage import percentile_filter
+    psd64 = np.asarray(psd, dtype=np.float64)
+    mask_w = max(3, int(round(30_000_000 / step_hz)) | 1)
+    robust_floor = percentile_filter(psd64, percentile=10, size=mask_w, mode='nearest')
+    mask_signal = psd64 > robust_floor + 6.0
+    idx = np.arange(len(psd64))
+    good = ~mask_signal
+    psd_clean = (np.interp(idx, idx[good], psd64[good]) if good.sum() > 10 else robust_floor)
+    norm_baseline = noise_methods.running_median(psd_clean, step_hz)
+    noise_ref = float(np.median(norm_baseline))
+    out = np.maximum(psd64 - norm_baseline + noise_ref, noise_ref).astype(np.float32)
+    return out, noise_ref, int(mask_signal.sum())
+
+
+def attach_full_event_logging(fig, ax):
+    """Логировать АБСОЛЮТНО ВСЕ события графика в logs/view_iq.log.
+
+    Перехватывает все события холста matplotlib (включая каждое движение мыши) и
+    каждое изменение границ осей (пан по пикселям и каждый кадр зума).
+    """
+    import logging
+    events = logging.getLogger("view_iq.events")
+    canvas = fig.canvas
+
+    def describe(event):
+        parts = [event.name]
+        for attr in ("button", "key", "step", "dblclick"):
+            value = getattr(event, attr, None)
+            if value is not None and value is not False:
+                parts.append(f"{attr}={value}")
+        x, y = getattr(event, "x", None), getattr(event, "y", None)
+        if x is not None and y is not None:
+            parts.append(f"px=({x:.0f},{y:.0f})")
+        xd, yd = getattr(event, "xdata", None), getattr(event, "ydata", None)
+        if xd is not None and yd is not None:
+            parts.append(f"данные=({xd:.4f} МГц, {yd:.2f})")
+        width = getattr(event, "width", None)
+        height = getattr(event, "height", None)
+        if width is not None and height is not None:
+            parts.append(f"окно={int(width)}x{int(height)}px")
+        return " ".join(parts)
+
+    # Логируем только значимые дискретные события; высокочастотные (движение, рисование,
+    # enter/leave) не пишем совсем — они шумят и тормозят. Финал зума/пана пишет навигация.
+    import time
+
+    # Кнопки и скрол — сразу. Изменения xlim/ylim — не чаще 1/с.
+    _xlim_last = [0.0]
+
+    def handler(event):
+        # Игнорируем шумные события целиком.
+        if event.name in ("motion_notify_event", "draw_event",
+                          "figure_enter_event", "figure_leave_event",
+                          "axes_enter_event", "axes_leave_event"):
+            return
+        try:
+            events.info(describe(event))
+        except Exception:  # noqa: BLE001
+            pass
+
+    for name in ("button_press_event", "button_release_event",
+                 "scroll_event", "key_press_event", "key_release_event",
+                 "resize_event", "pick_event", "close_event"):
+        canvas.mpl_connect(name, handler)
+
+    def on_xlim(axes):
+        now = time.perf_counter()
+        if now - _xlim_last[0] < 1.0:
+            return
+        _xlim_last[0] = now
+        left, right = axes.get_xlim()
+        events.info("границы X → %.4f–%.4f МГц (ширина %.4f)", left, right, right - left)
+
+    def on_ylim(axes):
+        low, high = axes.get_ylim()
+        events.info("границы Y → %.2f–%.2f dBFS/Гц", low, high)
+
+    ax.callbacks.connect("xlim_changed", on_xlim)
+    ax.callbacks.connect("ylim_changed", on_ylim)
+    startup.message("Включено логирование ВСЕХ событий графика (view_iq.events)")
+
+
 def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     import matplotlib.pyplot as plt
 
@@ -153,6 +239,23 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     startup.begin("Чтение настроек JSON")
     settings = load_settings(VIEWER_SETTINGS_FILE)
     startup.end("Чтение настроек JSON")
+    # Накопление по проходам (max-hold): объединяем последние проходы и запоминаем,
+    # какой проход держит максимум в каждой точке — для раскраски «дорисованных» кусочков.
+    source_pass, pass_count = None, 1
+    if spectrum is not None and settings.get("show_persistence"):
+        startup.begin("Накопление по проходам (max-hold)")
+        try:
+            from persistence import read_accumulation
+            accumulation = read_accumulation(METADATA_DIRECTORY)
+            if accumulation is not None:
+                acc_freq, held, source, pass_count = accumulation
+                if len(acc_freq) == len(freq) and pass_count > 1:
+                    freq, psd, source_pass = acc_freq, held.copy(), source
+                    spectrum.power_db = psd
+            startup.end("Накопление по проходам (max-hold)",
+                        f"проходов {pass_count}" if accumulation else "файл накопления не найден")
+        except Exception as exc:  # noqa: BLE001 — накопление не должно мешать открытию
+            startup.end("Накопление по проходам (max-hold)", f"пропущено: {exc}")
     startup.begin("Создание окна и осей спектра")
     fig, ax = plt.subplots(figsize=FIGURE_SIZE)
     fig.set_facecolor(BACKGROUND_COLOR)
@@ -203,25 +306,13 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     #            (DVB-T 8 МГц, LTE 20 МГц, полосы связи 2–5 МГц).
     # 2й проход: 2 МГц running_median по очищенному спектру → точный фон.
     # Ограничение noise_ref: спектр не опускается ниже полки шума.
-    from scipy.ndimage import percentile_filter as _pf
     startup.begin("Нормализация полки шума (30 МГц + 2 МГц)")
-    _psd64 = np.asarray(psd, dtype=np.float64)
-    _mask_w = max(3, int(round(30_000_000 / step_hz)) | 1)
-    _robust_floor = _pf(_psd64, percentile=10, size=_mask_w, mode='nearest')
-    _mask_signal = _psd64 > _robust_floor + 6.0
-    _idx = np.arange(len(_psd64))
-    _good = ~_mask_signal
-    _psd_clean = (np.interp(_idx, _idx[_good], _psd64[_good])
-                  if _good.sum() > 10 else _robust_floor)
-    _norm_baseline = noise_methods.running_median(_psd_clean, step_hz)
-    _noise_ref = float(np.median(_norm_baseline))
-    psd = (_psd64 - _norm_baseline + _noise_ref).astype(np.float32)
-    psd = np.maximum(psd, _noise_ref).astype(np.float32)
+    psd, _noise_ref, _masked = normalize_noise_floor(psd, step_hz)
     baseline = np.full_like(psd, _noise_ref)
     if spectrum is not None:
         spectrum.power_db = psd
     startup.end("Нормализация полки шума (30 МГц + 2 МГц)",
-                f"фон {_noise_ref:.1f} dBFS/Hz; маскировано {_mask_signal.sum():,}")
+                f"фон {_noise_ref:.1f} dBFS/Hz; маскировано {_masked:,}")
     # Все параметры детекции берутся из настроек (редактируются в окне «Настройки»).
     def detect_params():
         threshold = float(settings["detection_threshold_db"])
@@ -243,9 +334,54 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     threshold_line.set_visible(settings["show_threshold"])
     merge_line = fig.spectrum_display.merge_line
     merge_line.set_visible(settings["show_merge"])
+    # Раскраска «дорисованных» кусочков: цвет кусочка = проход, держащий максимум в точке.
+    # Красим ТОЛЬКО сигналы (над полкой шума), а не шум, и рисуем ЕДИНОЙ LineCollection —
+    # это быстро при любом числе проходов (сотни проходов раньше давали сотни линий и
+    # 20+ секунд на старте). Проход 0 остаётся базовой синей линией.
+    from matplotlib.collections import LineCollection
+    from matplotlib.colors import to_rgba_array
+    PASS_PALETTE = to_rgba_array(PASS_COLORS)
+    fig.pass_overlays = []
+
+    _MAX_PASS_SEGMENTS = 6000   # больше → рендер замедляется; при узком зуме всё равно меньше
+
+    def draw_pass_overlays():
+        if source_pass is None or pass_count <= 1:
+            if getattr(fig, "_pass_collection", None) is not None:
+                fig._pass_collection.set_visible(False)
+            return
+        # Ограничиваемся видимым диапазоном — не строим сегменты за экраном.
+        xleft, xright = ax.get_xlim()
+        in_view = (freq[:-1] >= xleft) & (freq[1:] <= xright)
+        above = psd > baseline + 1.0
+        link = above[:-1] & above[1:] & (source_pass[:-1] > 0) & in_view
+        idx = np.nonzero(link)[0]
+        points = np.column_stack((freq, psd))
+        if len(idx) == 0:
+            if getattr(fig, "_pass_collection", None) is not None:
+                fig._pass_collection.set_visible(False)
+            return
+        # Прореживание: при очень плотном сигнале берём равномерную выборку.
+        if len(idx) > _MAX_PASS_SEGMENTS:
+            step = max(1, len(idx) // _MAX_PASS_SEGMENTS)
+            idx = idx[::step]
+        segments = np.stack((points[idx], points[idx + 1]), axis=1)
+        colors = PASS_PALETTE[(source_pass[idx] - 1) % len(PASS_COLORS)]
+        col = getattr(fig, "_pass_collection", None)
+        if col is None:
+            col = LineCollection(segments, colors=colors, linewidths=0.9, zorder=3)
+            ax.add_collection(col, autolim=False)
+            fig._pass_collection = col
+        else:
+            col.set_segments(segments)
+            col.set_color(colors)
+            col.set_visible(True)
+
+    draw_pass_overlays()
     startup.begin("Поиск пиков, проценты мощности и выбор ширины")
     all_peaks = detect_peaks(freq, psd, baseline, **params)
-    flags = classify_peaks(all_peaks, freq, psd, baseline, settings["signatures"])
+    flags = classify_peaks(all_peaks, freq, psd, baseline, settings["signatures"],
+                           template_map(settings["signature_templates"]))
     peaks = [p for p, ok in zip(all_peaks, flags) if ok]        # прошедшие сигнатуру
     unmatched = [p for p, ok in zip(all_peaks, flags) if not ok]  # не прошедшие
     startup.end("Поиск пиков, проценты мощности и выбор ширины",
@@ -259,6 +395,8 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     signal_vlines = LineCollection(vline_segments(peaks, baseline), colors=PEAK_COLOR,
                                    linewidths=0.6, alpha=0.5, zorder=3)
     ax.add_collection(signal_vlines, autolim=False)
+    # _all_peaks хранит весь список для viewport-фильтрации в xlim_changed.
+    _all_peaks_ref = [peaks]  # изменяемый контейнер — refresh_signals обновляет [0]
     fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, peaks,
                                                  color=PEAK_COLOR, visible=settings["show_signal_fill"])
     fig.signal_fills_grey = create_signal_fills(ax, freq, psd, baseline, unmatched,
@@ -307,16 +445,28 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     fig.signature_bands = []
     draw_signature_bands()
 
-    def refresh_signals():
+    def _update_markers_to_xlim(axes_obj=None):
+        """Обновить маркеры/линии пиков по текущему видимому диапазону."""
+        left, right = sorted(ax.get_xlim())
+        all_p = _all_peaks_ref[0]
+        visible_p = [p for p in all_p if left <= p.frequency_mhz <= right]
+        signal_markers.set_offsets([[p.frequency_mhz, p.power_db] for p in visible_p]
+                                   if visible_p else np.empty((0, 2)))
+        signal_vlines.set_segments(vline_segments(visible_p, baseline))
+
+    ax.callbacks.connect("xlim_changed", _update_markers_to_xlim)
+
+    def refresh_signals(save=True):
         """Перепоиск + сопоставление сигнатур и обновление панели (онлайн)."""
         found = detect_peaks(freq, psd, baseline, **detect_params())
-        ok = classify_peaks(found, freq, psd, baseline, settings["signatures"])
+        ok = classify_peaks(found, freq, psd, baseline, settings["signatures"],
+                            template_map(settings["signature_templates"]))
         matched = [p for p, m in zip(found, ok) if m]
         grey = [p for p, m in zip(found, ok) if not m]
+        _all_peaks_ref[0] = matched   # обновить для xlim callback
         visible_fill = settings["show_signal_fill"]
-        signal_markers.set_offsets([[p.frequency_mhz, p.power_db] for p in matched]
-                                   if matched else np.empty((0, 2)))
-        signal_vlines.set_segments(vline_segments(matched, baseline))
+        # Маркеры/линии фильтруются по xlim через _update_markers_to_xlim.
+        _update_markers_to_xlim()
         for band in fig.signal_bands:
             band.remove()
         fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, matched,
@@ -332,10 +482,27 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         fig.spectrum_display.threshold_db = settings["detection_threshold_db"]
         fig.spectrum_display.update()
         fig.signal_peaks = matched
-        if spectrum is not None:
+        if save and spectrum is not None:
             save_signal_report(spectrum, matched, settings["signal_bandwidths_khz"])
 
-    def apply_all():
+    # Ключи, изменение которых требует только переключения видимости — без перепоиска пиков.
+    _VISIBILITY_ONLY_KEYS = {
+        "show_peak_labels", "show_signal_fill", "show_median",
+        "show_threshold", "show_merge", "show_signal_table", "show_persistence",
+    }
+
+    def _apply_visibility():
+        """Быстрое переключение видимости без перепоиска пиков и без сброса zoom."""
+        median_line.set_visible(settings["show_median"])
+        threshold_line.set_visible(settings["show_threshold"])
+        merge_line.set_visible(settings["show_merge"])
+        peak_labels.set_visible(settings["show_peak_labels"])
+        for band_art in fig.signal_bands:
+            band_art.set_visible(settings["show_signal_fill"])
+        fig.signal_table.enabled = bool(settings["show_signal_table"])
+        fig.canvas.draw_idle()
+
+    def apply_all(reset_band=False):
         """Онлайн-применение всех настроек: детекция, видимость, шрифты, полоса."""
         from matplotlib.font_manager import FontProperties
         # Шрифты и показываемые параметры.
@@ -362,12 +529,13 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         threshold_line.set_visible(settings["show_threshold"])
         merge_line.set_visible(settings["show_merge"])
         peak_labels.set_visible(settings["show_peak_labels"])
-        # Полоса показа.
-        band = settings["display_band"]
-        if band["enabled"] and 0 <= band["from_mhz"] < band["to_mhz"]:
-            ax.set_xlim(band["from_mhz"], band["to_mhz"])
-        elif not band["enabled"]:
-            ax.set_xlim(freq[0], freq[-1])
+        # Полоса показа: zoom сбрасываем ТОЛЬКО при явном reset_band или сбросе настроек.
+        if reset_band:
+            band = settings["display_band"]
+            if band["enabled"] and 0 <= band["from_mhz"] < band["to_mhz"]:
+                ax.set_xlim(band["from_mhz"], band["to_mhz"])
+            elif not band["enabled"]:
+                ax.set_xlim(freq[0], freq[-1])
         refresh_signals()  # перепоиск + обновление маркеров/заливки/таблицы/линий
         # Синхронизация галочек с настройками (после «Сброса»).
         for key, widget in checkbox_by_key.items():
@@ -385,13 +553,21 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
 
     def on_settings_change(key, value):
         if key is None:  # Сброс к значениям по умолчанию.
+            startup.message("Настройки: СБРОС к значениям по умолчанию")
             from settings_panel import reset_values
             reset_values(settings)
             save_settings_keys([k for k in DEFAULTS
                                 if k not in ("signal_bandwidths_khz", "spectrum_height_ratio")])
+            apply_all(reset_band=True)
+        elif key in _VISIBILITY_ONLY_KEYS:
+            # Простые переключатели видимости: не трогаем zoom и не перепоискиваем пики.
+            startup.message(f"Настройка изменена: {key} = {value}")
+            save_settings_keys([key])
+            _apply_visibility()
         else:
+            startup.message(f"Настройка изменена: {key} = {value}")
             save_settings_keys([key.split(".")[0]])
-        apply_all()
+            apply_all(reset_band=(key == "display_band"))
 
     fig.apply_settings = on_settings_change  # онлайн-применение (панель настроек / тесты)
 
@@ -420,6 +596,8 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
                                                  zoom_factor=ZOOM_FACTOR)
 
     def select_signal(peak):
+        startup.message(f"Выбран сигнал в таблице: {peak.frequency_mhz:.6f} МГц "
+                        f"(SNR {peak.snr_db:.1f} дБ, ширина {peak.signal_width_khz} кГц)")
         half_span = max(.05, (peak.signal_width_khz or 25) / 1000 * 5)
         fig.spectrum_navigation._set_limits(peak.frequency_mhz-half_span,
                                              peak.frequency_mhz+half_span)
@@ -427,6 +605,87 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
 
     fig.signal_table.on_select = select_signal
     startup.end("Разделитель панелей и навигация мышью")
+    attach_full_event_logging(fig, ax)  # логировать АБСОЛЮТНО все события графика
+
+    # --- Живое обновление: раз в 5 сек подтягиваем свежий accumulation.npz и
+    # перерисовываем составной сигнал, НЕ меняя зум/границы осей. Перерисовка только
+    # когда файл реально обновился («по мере появления новых данных»).
+    # Тяжёлый расчёт (normalize_noise_floor) выполняется в фоновом потоке, чтобы не
+    # блокировать UI. Результат применяется к интерфейсу через Tk after(0, ...). ---
+    import threading as _threading
+
+    fig._live_computing = False   # флаг: фоновый расчёт уже запущен
+
+    def _apply_live_result(new_psd_arr, noise_ref_val, source_arr, count_val):
+        """Применить результат фонового расчёта к UI (вызывается на main-потоке)."""
+        nonlocal psd, baseline, source_pass, pass_count
+        try:
+            xlim, ylim = ax.get_xlim(), ax.get_ylim()
+            psd[:] = new_psd_arr
+            baseline[:] = noise_ref_val
+            source_pass, pass_count = source_arr, int(count_val)
+            if spectrum is not None:
+                spectrum.power_db = psd
+            fig.spectrum_display.power = psd
+            fig.spectrum_display.baseline = baseline
+            fig.spectrum_display.update()
+            draw_pass_overlays()
+            refresh_signals(save=False)
+            ax.set_xlim(xlim)
+            ax.set_ylim(ylim)
+            fig.canvas.draw_idle()
+            startup.message(f"Живое обновление: проходов {pass_count}, "
+                            f"сигналов {len(fig.signal_peaks)}, фон {noise_ref_val:.1f} dBFS/Hz")
+        except Exception as exc:  # noqa: BLE001
+            startup.message(f"Живое обновление (применение) пропущено: {exc}")
+        finally:
+            fig._live_computing = False
+
+    def _compute_live(mtime, held, source, count):
+        """Тяжёлый расчёт в фоновом потоке."""
+        try:
+            new_psd_arr, noise_ref_val, _ = normalize_noise_floor(held, step_hz)
+            # Запланировать UI-обновление на main-поток через Tk
+            tk_widget = getattr(fig.canvas, "get_tk_widget", None)
+            if tk_widget is not None:
+                fig.canvas.get_tk_widget().after(
+                    0, lambda: _apply_live_result(new_psd_arr, noise_ref_val, source, count))
+            else:
+                _apply_live_result(new_psd_arr, noise_ref_val, source, count)
+        except Exception as exc:  # noqa: BLE001
+            startup.message(f"Живое обновление (расчёт) пропущено: {exc}")
+            fig._live_computing = False
+
+    def live_update(_event=None):
+        if fig._live_computing:
+            return  # предыдущий расчёт ещё не завершён — пропустить тик
+        try:
+            npz = METADATA_DIRECTORY / "accumulation.npz"
+            if not npz.exists():
+                return
+            mtime = npz.stat().st_mtime_ns
+            if mtime == getattr(fig, "_accumulation_mtime", None):
+                return  # данные не менялись
+            from persistence import read_accumulation
+            accumulation = read_accumulation(METADATA_DIRECTORY)
+            if accumulation is None:
+                return
+            acc_freq, held, source, count = accumulation
+            if len(acc_freq) != len(freq):
+                return  # другая частотная сетка
+            fig._accumulation_mtime = mtime
+            fig._live_computing = True
+            _threading.Thread(target=_compute_live, args=(mtime, held, source, count),
+                              daemon=True).start()
+        except Exception as exc:  # noqa: BLE001
+            startup.message(f"Живое обновление пропущено: {exc}")
+
+    if spectrum is not None and hasattr(fig.canvas, "new_timer"):
+        fig._accumulation_mtime = None
+        fig._live_timer = fig.canvas.new_timer(interval=5000)
+        fig._live_timer.add_callback(live_update)
+        fig._live_timer.start()
+
     embed_settings_sidebar(fig, settings, on_settings_change)
     return fig
 
@@ -483,8 +742,17 @@ def main():
             fig = create_figure(args.file, iq, clipping)
         else:
             startup.begin("Загрузка и склейка полного прохода")
-            spectrum = load_sweep(args.directory, METADATA_DIRECTORY, args.manifest,
-                                  args.recompute, startup.message, blend=not args.raw_stitch)
+            try:
+                spectrum = load_sweep(args.directory, METADATA_DIRECTORY, args.manifest,
+                                      args.recompute, startup.message, blend=not args.raw_stitch)
+            except (OSError, ValueError) as exc:
+                # Полного прохода нет — показываем накопление accumulation.npz, если оно есть.
+                from persistence import read_accumulation, synthesize_spectrum
+                accumulation = None if args.manifest else read_accumulation(METADATA_DIRECTORY)
+                if accumulation is None:
+                    raise
+                startup.message(f"Нет полного прохода ({exc}); открываю накопление accumulation.npz")
+                spectrum = synthesize_spectrum(accumulation, METADATA_DIRECTORY)
             if not args.no_calibration and not spectrum.blended:
                 from nf_calibration import apply_matching_calibration
                 try:

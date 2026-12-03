@@ -30,10 +30,15 @@ class PeakLabels(Artist):
         self.labels, self.label_boxes = [], []
         xmin, xmax = sorted(ax.get_xlim())
         ymin, ymax = sorted(ax.get_ylim())
+        # При широком охвате подписи не читаются и только тормозят рендер — не рисуем.
+        if xmax - xmin > 50.0:
+            self.stale = False
+            return
         visible = [p for p in self.peaks if xmin <= p.frequency_mhz <= xmax
                    and ymin <= p.power_db <= ymax]
         # Самые сильные сигналы получают ближайшие свободные места первыми.
-        capacity = max(1, int(area.width / 55) * max(1, int(area.height / 160)))
+        # Жёсткий лимит 30: каждый Annotation очень дорог (стрелка+текст+рамка).
+        capacity = min(30, max(1, int(area.width / 55) * max(1, int(area.height / 160))))
         for peak in sorted(visible, key=lambda p: p.power_db, reverse=True)[:capacity]:
             lines = []
             if self.show_parameters.get("frequency", True):

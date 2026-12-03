@@ -1,11 +1,14 @@
 """Перетаскиваемый разделитель панелей с сохранением пропорции в JSON."""
 
 import json
+import logging
 import math
 from pathlib import Path
 import sys
 from matplotlib.backend_bases import MouseButton, MouseEvent
 from matplotlib.backend_tools import Cursors
+
+log = logging.getLogger(__name__)  # пишется в logs/view_iq.log через перехват в startup_log
 
 
 class PanelLayout:
@@ -57,6 +60,7 @@ class PanelLayout:
                 binding = self.native_widget.bind(sequence, callback, add="+")
                 self.native_bindings.append((sequence, binding))
         self.apply()
+        self._log_window_size("старт")
 
     def apply(self):
         bottom, top = 0.04, 0.98
@@ -161,8 +165,27 @@ class PanelLayout:
             self.save()
             self.figure.canvas.draw_idle()
 
+    def _log_window_size(self, reason):
+        """Записать размер окна в лог при реальном изменении (без спама)."""
+        canvas = int(self.figure.bbox.width), int(self.figure.bbox.height)
+        window = None
+        if self.native_widget is not None:
+            try:
+                root = self.native_widget.winfo_toplevel()
+                window = (root.winfo_width(), root.winfo_height())
+            except Exception:  # noqa: BLE001 — размеры Tk не критичны для лога
+                window = None
+        state = (canvas, window)
+        if state == getattr(self, "_logged_size", None):
+            return
+        self._logged_size = state
+        where = f"окно {window[0]}×{window[1]} px; " if window else ""
+        log.info("Размер (%s): %sобласть графика %d×%d px; пропорция спектра %.3f",
+                 reason, where, canvas[0], canvas[1], self.ratio)
+
     def on_resize(self, event):
         self.apply()
+        self._log_window_size("ресайз")
         self.figure.canvas.draw_idle()
 
     def on_close(self, event):

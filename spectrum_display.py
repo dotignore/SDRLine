@@ -1,5 +1,8 @@
 ﻿"""Min/max display envelope; analysis always uses the full-resolution arrays."""
+import logging
 import numpy as np
+
+log = logging.getLogger(__name__)  # пишется в logs/view_iq.log через перехват в startup_log
 
 
 def envelope_indices(values, first, stop, buckets):
@@ -22,10 +25,8 @@ class SpectrumDisplay:
         self.threshold_db, self.merge_db = threshold_db, merge_db
         self.spectrum_line, = axes.plot([], [], color='#59b9f4', linewidth=.75)
         self.median_line, = axes.plot([], [], color='#ffac5b', linewidth=1.5)
-        # Порог детекции: полка + threshold_db. Тонкая полупрозрачная пунктирная линия.
         self.threshold_line, = axes.plot([], [], color='#ffac5b', linewidth=.7,
                                          linestyle=(0, (4, 3)), alpha=.45)
-        # Порог объединения сигнала: полка + merge_db. Тонкая полупрозрачная линия-точки.
         self.merge_line, = axes.plot([], [], color='#ffac5b', linewidth=.7,
                                      linestyle=(0, (1, 3)), alpha=.45)
         low = min(float(power.min()), float(baseline.min()))
@@ -34,6 +35,8 @@ class SpectrumDisplay:
         axes.set_ylim(low-margin, high+margin)
         self.connections = [axes.callbacks.connect('xlim_changed', self.update),
             axes.figure.canvas.mpl_connect('resize_event', self.update)]
+        log.info("SpectrumDisplay создан: %d точек, диапазон %.1f–%.1f МГц",
+                 len(frequency), float(frequency[0]), float(frequency[-1]))
         self.update()
 
     def update(self, event=None):
@@ -51,3 +54,5 @@ class SpectrumDisplay:
                                      self.baseline[median_indices] + self.threshold_db)
         self.merge_line.set_data(self.frequency[median_indices],
                                  self.baseline[median_indices] + self.merge_db)
+        log.debug("update: диапазон %.4f–%.4f МГц, точек %d/%d",
+                  left, right, len(selected), len(self.frequency))

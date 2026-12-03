@@ -3,8 +3,8 @@
   "rx_channel_index": 0,
   "start_frequency_hz": 70000000,
   "stop_frequency_hz": 1000000000,
-  "first_segment_width_hz": 30000000,
-  "segment_width_hz": 50000000,
+  "first_segment_width_hz": 56000000,
+  "segment_width_hz": 56000000,
   "sample_rate_hz": 61400000,
   "analog_bandwidth_hz": 56000000,
   "rx_gain_db": 65,
@@ -16,7 +16,7 @@
   "high_process_priority": true,
   "enable_usb_raw_io": true,
   "gain_mode": "manual",
-  "sample_format": "SC16_Q11_META",
+  "sample_format": "SC8_Q7_META",
   "stream_num_buffers": 128,
   "stream_buffer_samples": 262144,
   "stream_num_transfers": 32,
@@ -25,7 +25,7 @@
   "fft_size": 65536,
   "fft_hop_samples": 32768,
   "spectrum_grid_hz": 1000,
-  "save_raw_iq": true,
+  "save_raw_iq": false,
   "output_root_directory": "C:/github/SDRLine/swap",
   "output_directory_prefix": "sweep"
 }

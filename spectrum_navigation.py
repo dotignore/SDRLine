@@ -1,7 +1,11 @@
 """Увеличение частотной шкалы колесом и перемещение левой кнопкой мыши."""
 
+import logging
+import time
 import numpy as np
 from matplotlib.backend_bases import MouseButton
+
+log = logging.getLogger(__name__)  # пишется в logs/view_iq.log через перехват в startup_log
 
 
 class SpectrumNavigation:
@@ -13,6 +17,7 @@ class SpectrumNavigation:
                                 self.full_limits[1] - self.full_limits[0])
         self.zoom_factor = zoom_factor
         self.drag = None
+        self._last_draw_time = 0.0   # троттлинг draw_idle() во время drag
         self.connections = [
             self.canvas.mpl_connect("scroll_event", self.on_scroll),
             self.canvas.mpl_connect("button_press_event", self.on_press),
@@ -30,12 +35,16 @@ class SpectrumNavigation:
         if toolbar is not None:
             toolbar.push_current()
 
-    def _set_limits(self, left, right):
+    def _set_limits(self, left, right, force_draw=False):
         low, high = self.full_limits
         span = np.clip(right - left, self.minimum_span, high - low)
         left = np.clip(left, low, high - span)
         self.axes.set_xlim(left, left + span)
-        self.canvas.draw_idle()
+        # Во время drag рендерим не чаще 20 FPS (50 мс), иначе каждый пиксель → полный рендер.
+        now = time.perf_counter()
+        if force_draw or now - self._last_draw_time >= 0.05:
+            self.canvas.draw_idle()
+            self._last_draw_time = now
 
     def on_scroll(self, event):
         if event.inaxes is not self.axes or event.xdata is None or self._toolbar_active():
@@ -54,16 +63,26 @@ class SpectrumNavigation:
         new_left = event.xdata - fraction * new_span
         self._set_limits(new_left, new_left + new_span)
         self._remember()
+        left, right = self.axes.get_xlim()
+        log.info("Зум колесом (%s) у %.4f МГц → диапазон %.4f–%.4f МГц, ширина %.4f МГц",
+                 "приблизить" if steps > 0 else "отдалить", event.xdata, left, right, right - left)
 
     def on_press(self, event):
-        if event.inaxes is not self.axes or event.button != MouseButton.LEFT or self._toolbar_active():
+        if event.inaxes is not self.axes or self._toolbar_active():
+            return
+        btn = getattr(event.button, "name", str(event.button))
+        x_mhz = f"{event.xdata:.4f} МГц" if event.xdata is not None else "—"
+        if event.button != MouseButton.LEFT:
+            log.info("Нажатие кнопки %s в точке %s", btn, x_mhz)
             return
         if event.dblclick:
             self.drag = None
             self._set_limits(*self.full_limits)
             self._remember()
+            log.info("Двойной клик (сброс масштаба) в %s → диапазон %.4f–%.4f МГц",
+                     x_mhz, self.full_limits[0], self.full_limits[1])
         else:
-            # Пиксели и исходные пределы исключают рывки при изменении xdata в процессе drag.
+            log.info("Нажатие LEFT в %s — начало перетаскивания", x_mhz)
             self.drag = (event.x, self.axes.get_xlim(), self.axes.bbox.width)
 
     def on_motion(self, event):
@@ -80,3 +99,9 @@ class SpectrumNavigation:
         if self.drag is not None:
             self.drag = None
             self._remember()
+            # Финальный рендер — показать точное положение после отпускания.
+            self._last_draw_time = 0.0
+            self.canvas.draw_idle()
+            left, right = self.axes.get_xlim()
+            log.info("Перетаскивание завершено → диапазон %.4f–%.4f МГц, ширина %.4f МГц",
+                     left, right, right - left)

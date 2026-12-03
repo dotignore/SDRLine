@@ -3,7 +3,8 @@ import numpy as np
 
 from signatures import (normalize_range, normalize_signature, sort_ranges,
                         level_width_khz, range_for, matches, classify_peaks,
-                        BUILTIN_TEMPLATES, default_range)
+                        matches_range, template_map, xdb_bandwidth_khz,
+                        occupied_bandwidth_khz, BUILTIN_TEMPLATES, default_range)
 
 
 class _Peak:
@@ -76,6 +77,74 @@ class SignatureTests(unittest.TestCase):
         for template in BUILTIN_TEMPLATES:
             self.assertIsNotNone(normalize_signature(template))
         self.assertIsNotNone(normalize_range(default_range()))
+
+    def test_normalize_keeps_filters_and_color(self):
+        rng = normalize_range(dict(name="z", from_mhz=88, to_mhz=108, color="#4cc9f0",
+                                   filters=["FM-вещание", "", 5, "NFM 12,5 кГц"],
+                                   min_peak_db=6, width_min_khz=5, width_max_khz=25,
+                                   min_level_db=3, max_level_db=None))
+        self.assertEqual(rng["color"], "#4cc9f0")
+        self.assertEqual(rng["filters"], ["FM-вещание", "NFM 12,5 кГц"])
+
+    def test_sm328_measurements(self):
+        f = np.linspace(100.0, 100.5, 5001)          # шаг 0.1 кГц
+        noise = np.full_like(f, -100.0)
+        psd = noise.copy()
+        psd[(f >= 100.20) & (f <= 100.40)] = -80.0    # плоский верх 200 кГц, 20 дБ над полкой
+        idx = int(np.argmin(np.abs(f - 100.30)))
+        self.assertAlmostEqual(xdb_bandwidth_khz(idx, f, psd, 10.0), 200.0, delta=2.0)
+        self.assertAlmostEqual(occupied_bandwidth_khz(idx, f, psd, noise, 1.0), 198.0, delta=4.0)
+
+    def test_matches_sm328_mask(self):
+        f = np.linspace(100.0, 100.5, 5001)
+        noise = np.full_like(f, -100.0)
+        psd = noise.copy()
+        psd[(f >= 100.20) & (f <= 100.40)] = -80.0
+        idx = int(np.argmin(np.abs(f - 100.30)))
+        peak = _Peak(idx, 100.30, -80.0, -100.0)       # SNR = 20 дБ
+        base = dict(min_peak_db=10, width_min_khz=1, width_max_khz=100000,
+                    min_level_db=3, max_level_db=None, xdb_level_db=10)
+        ok = normalize_signature({**base, "xdb_min_khz": 150, "xdb_max_khz": 260})
+        bad = normalize_signature({**base, "xdb_min_khz": 10, "xdb_max_khz": 50})
+        self.assertTrue(matches(peak, f, psd, noise, ok))     # 200 кГц ∈ [150,260]
+        self.assertFalse(matches(peak, f, psd, noise, bad))   # 200 кГц ∉ [10,50]
+
+    def test_optional_criteria_and(self):
+        peak = _Peak(self.center, 100.25, 8.0)   # SNR 8, ширина ~12 кГц
+        # Пустая сигнатура — все критерии выключены — пропускает любой сигнал.
+        empty = normalize_signature(dict(min_peak_db=None, width_min_khz=None, width_max_khz=None,
+                                         min_level_db=None, max_level_db=None))
+        self.assertTrue(matches(peak, self.f, self.y, self.floor, empty))
+        # Включён только порог пика: 8 ≥ 6 проходит, 8 ≥ 20 — нет; ширина не проверяется.
+        only_peak = normalize_signature(dict(min_peak_db=6, width_min_khz=None, width_max_khz=None,
+                                             min_level_db=None, max_level_db=None))
+        self.assertTrue(matches(peak, self.f, self.y, self.floor, only_peak))
+        high_peak = normalize_signature(dict(min_peak_db=20, width_min_khz=None, width_max_khz=None,
+                                             min_level_db=None, max_level_db=None))
+        self.assertFalse(matches(peak, self.f, self.y, self.floor, high_peak))
+
+    def test_classify_uses_range_criteria(self):
+        peak = _Peak(self.center, 100.25, 8.0)   # SNR 8, ширина ~12 кГц
+        passes = normalize_range(dict(name="ok", from_mhz=100, to_mhz=100.5, min_peak_db=6,
+                                      width_min_khz=8, width_max_khz=18, min_level_db=6,
+                                      max_level_db=None))
+        fails = normalize_range(dict(name="no", from_mhz=100, to_mhz=100.5, min_peak_db=20,
+                                     width_min_khz=8, width_max_khz=18, min_level_db=6,
+                                     max_level_db=None))
+        self.assertEqual(classify_peaks([peak], self.f, self.y, self.floor, [passes]), [True])
+        self.assertEqual(classify_peaks([peak], self.f, self.y, self.floor, [fails]), [False])
+
+    def test_range_filters_are_or(self):
+        narrow = dict(name="n", min_peak_db=6, width_min_khz=8, width_max_khz=18,
+                      min_level_db=6, max_level_db=None)
+        wide = dict(name="w", min_peak_db=6, width_min_khz=100, width_max_khz=200,
+                    min_level_db=6, max_level_db=None)
+        library = template_map([narrow, wide])
+        peak = _Peak(self.center, 100.25, 8.0)   # ~12 кГц → подходит под narrow
+        self.assertTrue(matches_range(peak, self.f, self.y, self.floor, {"filters": ["n", "w"]},
+                                      library))
+        self.assertFalse(matches_range(peak, self.f, self.y, self.floor, {"filters": ["w"]},
+                                       library))
 
 
 if __name__ == "__main__":

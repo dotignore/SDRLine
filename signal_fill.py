@@ -68,6 +68,6 @@ def create_signal_fills(axes, frequency_mhz, spectrum_db, noise_db, peaks,
     # One artist for the entire sweep, rather than thousands of fill_between
     # artists. Each polygon still has its own classified bandwidth.
     fill = VisibleSignalFills(polygons, facecolor=color, edgecolor=color,
-                          alpha=.25, hatch="////", linewidth=.5, zorder=1, visible=visible)
+                          alpha=.30, linewidth=.5, zorder=1, visible=visible)
     axes.add_collection(fill, autolim=False)
     return [fill]

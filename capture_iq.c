@@ -33,6 +33,7 @@ static bool high_process_priority;
 static bool enable_usb_raw_io;
 static bladerf_gain_mode gain_mode;
 static bladerf_format sample_format;
+static bool sample_is_8bit;  /* true для SC8_Q7_META: по USB 8 бит, внутри расширяем до Q11 */
 static unsigned int stream_num_buffers;
 static unsigned int stream_buffer_samples;
 static unsigned int stream_num_transfers;
@@ -182,8 +183,12 @@ static int load_config(const char *requested){
             if(!cJSON_IsString(item)||strcmp(item->valuestring,"manual"))return config_error(item->string,"supported value: manual");
             *(bladerf_gain_mode*)setting->target=BLADERF_GAIN_MGC;break;
         case CFG_FORMAT:
-            if(!cJSON_IsString(item)||strcmp(item->valuestring,"SC16_Q11_META"))return config_error(item->string,"supported value: SC16_Q11_META (preserves timestamps)");
-            *(bladerf_format*)setting->target=BLADERF_FORMAT_SC16_Q11_META;break;
+            if(cJSON_IsString(item)&&!strcmp(item->valuestring,"SC16_Q11_META"))
+                *(bladerf_format*)setting->target=BLADERF_FORMAT_SC16_Q11_META;
+            else if(cJSON_IsString(item)&&!strcmp(item->valuestring,"SC8_Q7_META"))
+                *(bladerf_format*)setting->target=BLADERF_FORMAT_SC8_Q7_META;
+            else return config_error(item->string,"supported: SC16_Q11_META or SC8_Q7_META (both preserve timestamps)");
+            break;
         }
     }
     for(size_t i=0;i<SETTING_COUNT;i++)if(!seen[i])return config_error(config_settings[i].name,"missing required setting");
@@ -201,6 +206,7 @@ static int load_config(const char *requested){
     return 0;
 }
 static int validate_config(void){
+    sample_is_8bit=(sample_format==BLADERF_FORMAT_SC8_Q7_META);
     if(start_frequency_hz<70000000||stop_frequency_hz>6000000000ULL||stop_frequency_hz<=start_frequency_hz)return config_error("start_frequency_hz/stop_frequency_hz","require 70000000 <= start < stop <= 6000000000");
     if(!first_segment_width_hz||!segment_width_hz)return config_error("segment widths","must be positive");
     if(!sample_rate_hz||sample_rate_hz>61440000||!analog_bandwidth_hz||analog_bandwidth_hz>56000000||analog_bandwidth_hz>sample_rate_hz||segment_width_hz>analog_bandwidth_hz||first_segment_width_hz>analog_bandwidth_hz)return config_error("bandwidth/sample_rate_hz","require useful widths <= analog bandwidth <= sample rate <= 61440000; analog bandwidth <= 56000000");
@@ -249,18 +255,28 @@ static int configure_usb_io(struct bladerf *dev) {
     return 1;
 }
 
-/* Metadata remains in memory; only interleaved int16 I,Q is written to disk. */
+/* Приём в int16 I,Q (Q11). Для SC8_Q7_META принимаем по USB 8 бит (вдвое меньше
+ * трафика — быстрее и меньше оверранов) и сразу расширяем Q7->Q11 (x16), так что
+ * весь остальной тракт (headroom, PSD, запись на диск, анализ) не меняется. */
 static int receive(struct bladerf *dev, int16_t *data, uint64_t count,
                    uint64_t *first_timestamp, bool require_contiguous)
 {
     uint64_t offset = 0, expected_timestamp = 0;
+    int8_t *chunk8 = NULL;
+    if (sample_is_8bit) {
+        chunk8 = malloc((size_t)read_chunk_samples * 2);  /* 2 байта на отсчёт (I,Q int8) */
+        if (!chunk8) { log_message("ERROR allocating 8-bit receive chunk"); return -1; }
+    }
     while (offset < count) {
         struct bladerf_metadata meta = {0};
         unsigned int n = (unsigned int)((count - offset > read_chunk_samples)
                                       ? read_chunk_samples : count - offset);
         meta.flags = BLADERF_META_FLAG_RX_NOW;
-        if (check(bladerf_sync_rx(dev, data + 2 * (size_t)offset, n, &meta,
-                                 timeout_ms), "Receive IQ") < 0) return -1;
+        void *destination = sample_is_8bit ? (void *)chunk8
+                                           : (void *)(data + 2 * (size_t)offset);
+        if (check(bladerf_sync_rx(dev, destination, n, &meta, timeout_ms), "Receive IQ") < 0) {
+            free(chunk8); return -1;
+        }
         if (meta.actual_count == 0 || meta.actual_count > n ||
             (require_contiguous && ((meta.status & (BLADERF_META_STATUS_OVERRUN |
                                                    BLADERF_META_STATUS_UNDERRUN)) ||
@@ -270,12 +286,18 @@ static int receive(struct bladerf *dev, int16_t *data, uint64_t count,
                     "timestamp=%" PRIu64 ", expected=%" PRIu64,
                     meta.status, meta.actual_count, n, meta.timestamp,
                     expected_timestamp);
-            return -1;
+            free(chunk8); return -1;
+        }
+        if (sample_is_8bit) {   /* Q7 (±128) -> Q11 (±2048): ровно x16, пороги/нормировка не меняются */
+            int16_t *out = data + 2 * (size_t)offset;
+            for (unsigned int k = 0; k < meta.actual_count * 2u; k++)
+                out[k] = (int16_t)((int)chunk8[k] << 4);
         }
         if (offset == 0) *first_timestamp = meta.timestamp;
         expected_timestamp = meta.timestamp + meta.actual_count;
         offset += meta.actual_count;
     }
+    free(chunk8);
     return 0;
 }
 
@@ -456,7 +478,7 @@ int main(int argc,char **argv) {
     int settings_closed=fclose(settings_file);
     if(settings_written!=config_json_size||settings_closed){log_message("ERROR writing config snapshot");goto cleanup;}
     log_message("CONFIG loaded: %s; snapshot=%s",config_path,settings_path);
-    log_message("START sweep %.3f..%.3f MHz segments=%u capture=%u ms raw_iq=%s",start_frequency_hz/1e6,stop_frequency_hz/1e6,segment_count(),capture_duration_ms,save_raw_iq?"yes":"no");
+    log_message("START sweep %.3f..%.3f MHz segments=%u capture=%u ms raw_iq=%s USB_format=%s",start_frequency_hz/1e6,stop_frequency_hz/1e6,segment_count(),capture_duration_ms,save_raw_iq?"yes":"no",sample_is_8bit?"SC8_Q7 8-bit (expanded to Q11)":"SC16_Q11 16-bit");
     log_message("Output=%s; raw estimate=%.2f GiB; PSD grid=%u Hz",directory,
                 fmin(segment_count(),limit)*count*4.0/(1024*1024*1024),spectrum_grid_hz);
     if(high_process_priority){

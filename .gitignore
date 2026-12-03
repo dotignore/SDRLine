@@ -10,7 +10,7 @@
 *.sc16q11
 /.venv/
 __pycache__/
-/startup.log
+/logs/
 /smoke.config
 /bladerf.log
 
@@ -20,3 +20,5 @@ __pycache__/
 
 /nf_calibration.npz
 /nf_calibrations/
+
+/PIC/*.mp4

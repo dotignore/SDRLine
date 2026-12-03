@@ -18,7 +18,7 @@
   ],
   "merge_above_noise_db": 0.5,
   "minimum_signal_width_khz": 8.0,
-  "spectrum_height_ratio": 0.25689,
+  "spectrum_height_ratio": 0.45925,
   "table_font_size": 8,
   "peak_label_font_size": 8,
   "axis_font_size": 9,
@@ -26,7 +26,7 @@
   "font_family": "DejaVu Sans",
   "show_peak_labels": false,
   "show_median": true,
-  "show_signal_fill": false,
+  "show_signal_fill": true,
   "show_signal_table": true,
   "display_band": {
     "enabled": true,
@@ -41,17 +41,28 @@
   },
   "show_threshold": true,
   "show_merge": true,
+  "show_persistence": true,
+  "persistence_passes": 6,
   "signatures": [
     {
       "name": "FM",
       "from_mhz": 88.0,
-      "to_mhz": 100.0,
-      "color": "#00ff00",
-      "min_peak_db": 6.0,
-      "width_min_khz": 6.0,
-      "width_max_khz": 18.0,
+      "to_mhz": 108.0,
+      "color": "#008000",
+      "filters": [
+        "FM-\u0432\u0435\u0449\u0430\u043d\u0438\u0435"
+      ],
+      "min_peak_db": 12.0,
+      "width_min_khz": 60.0,
+      "width_max_khz": 600.0,
       "min_level_db": 3.0,
-      "max_level_db": null
+      "max_level_db": null,
+      "xdb_level_db": 10.0,
+      "xdb_min_khz": 60.0,
+      "xdb_max_khz": 400.0,
+      "occupied_beta_percent": 1.0,
+      "occupied_min_khz": 60.0,
+      "occupied_max_khz": 400.0
     }
   ],
   "signature_templates": [
@@ -69,6 +80,14 @@
       "width_min_khz": 6.0,
       "width_max_khz": 18.0,
       "min_level_db": 3.0,
+      "max_level_db": null
+    },
+    {
+      "name": "FM",
+      "min_peak_db": 10.0,
+      "width_min_khz": 120.0,
+      "width_max_khz": 230.0,
+      "min_level_db": 6.0,
       "max_level_db": null
     }
   ]

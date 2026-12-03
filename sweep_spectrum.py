@@ -60,11 +60,20 @@ def select_sweep(data_directory, metadata_directory, manifest=None, progress=Non
                 raise ValueError('different data directory')
             for row in segments:
                 name = row.get('iq_file')
-                if not name or Path(name).name != name:
-                    raise ValueError('missing or invalid IQ filename')
-                raw = root / name
-                if raw.stat().st_size != row['samples'] * 4:
-                    raise ValueError(f'Wrong IQ size: {raw}')
+                if name:  # сырое IQ сохранено (save_raw_iq=true) — проверяем его размер
+                    if Path(name).name != name:
+                        raise ValueError('invalid IQ filename')
+                    raw = root / name
+                    if raw.stat().st_size != row['samples'] * 4:
+                        raise ValueError(f'Wrong IQ size: {raw}')
+                else:  # save_raw_iq=false: IQ нет — нужен готовый сегментный PSD
+                    psd_name = row.get('psd_file')
+                    if not psd_name or Path(psd_name).name != psd_name:
+                        raise ValueError('missing IQ and PSD filename')
+                    bins = (row['stop_hz'] - row['start_hz']) // header['grid_hz']
+                    cache = root / psd_name
+                    if cache.stat().st_size != bins * 4:
+                        raise ValueError(f'Wrong PSD size: {cache}')
             return path.resolve(), root, header, segments
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if manifest:
@@ -111,14 +120,19 @@ def _segment_psd(root, header, row, recompute, native=None):
     bins = (row['stop_hz'] - row['start_hz']) // grid
     if bins != row['psd_bins'] or bins * grid != row['stop_hz'] - row['start_hz']:
         raise ValueError('RF boundaries are not on the common grid')
-    raw = root / row['iq_file']
+    iq_name = row.get('iq_file')
     cache = root / row['psd_file']
     psd, source = None, None
-    if not recompute and cache.is_file() and cache.stat().st_size == bins * 4 and cache.stat().st_mtime_ns >= raw.stat().st_mtime_ns:
-        candidate = np.fromfile(cache, dtype='<f4')
-        if np.isfinite(candidate).all():
-            psd, source = candidate, 'PSD'
+    if not recompute and cache.is_file() and cache.stat().st_size == bins * 4:
+        # Без IQ (save_raw_iq=false) доверяем готовому PSD; с IQ — только если кэш не старше.
+        fresh = True if not iq_name else cache.stat().st_mtime_ns >= (root / iq_name).stat().st_mtime_ns
+        if fresh:
+            candidate = np.fromfile(cache, dtype='<f4')
+            if np.isfinite(candidate).all():
+                psd, source = candidate, 'PSD'
     if psd is None:
+        if native is None and not iq_name:
+            raise ValueError(f"No IQ and no usable PSD cache for segment {row['index']}")
         frequencies, power = _full_iq_psd(root, header, row) if native is None else native
         target = row['start_hz'] + (np.arange(bins) + .5) * grid - row['center_hz']
         psd = (10*np.log10(np.maximum(np.interp(target, frequencies, power), 1e-30))).astype(np.float32)
