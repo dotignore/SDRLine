@@ -399,9 +399,8 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     _all_peaks_ref = [peaks]  # изменяемый контейнер — refresh_signals обновляет [0]
     fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, peaks,
                                                  color=PEAK_COLOR, visible=settings["show_signal_fill"])
-    fig.signal_fills_grey = create_signal_fills(ax, freq, psd, baseline, unmatched,
-                                                color=UNMATCHED_COLOR, visible=settings["show_signal_fill"])
-    fig.signal_bands = [*fig.signal_fills_green, *fig.signal_fills_grey]
+    fig.signal_fills_grey = []
+    fig.signal_bands = [*fig.signal_fills_green]
     peak_labels = PeakLabels(ax, peaks, font_size=settings["peak_label_font_size"],
                               color=PEAK_COLOR, background=BACKGROUND_COLOR,
                               show_parameters=settings["show_parameters"],
@@ -471,9 +470,8 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
             band.remove()
         fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, matched,
                                                      color=PEAK_COLOR, visible=visible_fill)
-        fig.signal_fills_grey = create_signal_fills(ax, freq, psd, baseline, grey,
-                                                    color=UNMATCHED_COLOR, visible=visible_fill)
-        fig.signal_bands = [*fig.signal_fills_green, *fig.signal_fills_grey]
+        fig.signal_fills_grey = []
+        fig.signal_bands = [*fig.signal_fills_green]
         draw_signature_bands()  # обновить верхние полосы участков (диапазон/цвет)
         peak_labels.peaks = matched
         peak_labels.stale = True
