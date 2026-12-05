@@ -18,7 +18,7 @@ Multiple passes can be accumulated in the viewer: each sweep is drawn on top of 
 ones, so signal drift, intermittent transmissions and noise-floor variation become visible
 across time — something a single-pass scanner cannot show.
 
-| | SDRline | Stepped (fast) | Stepped (thorough) |
+| | SDRline | SDR (fast) | SDR (thorough) |
 |---|---|---|---|
 | **Scanning type** | Wideband panoramic sweep | Standard stepped scanning | Standard stepped scanning |
 | **Dwell per step** | — | 0.5 s | 3 s |
@@ -36,16 +36,25 @@ across time — something a single-pass scanner cannot show.
 `capture_iq.c` records 119 segments (the first 70–100 MHz, the rest 50 MHz each) and saves
 the raw IQ, spectra, a combined spectrum for the GUI, and a manifest. Parameters live in `capture_iq.json`.
 
-Build and run (PowerShell, from the project root):
+**Quick start** — connect bladeRF, then double-click or run from the project root:
 
-```powershell
-.\build.ps1
-.\build\capture_iq.exe
+```bat
+capture_iq.bat
 ```
 
-Build uses MSVC (x64 Native Tools) or a local Zig (`python -m pip install --target tools/compiler ziglang`).
+This checks the device, builds if needed, clears the swap folder, and starts capture.
+Results land in `swap/` and `metadata/`.
+
+Manual steps (PowerShell):
+
+```powershell
+.\build.ps1              # compile capture_iq.exe (MSVC or Zig)
+.\build\capture_iq.exe  # run capture
+```
+
 A bladeRF USB driver and a compatible FPGA are required; the installer is
-`tools/bladeRF-win-installer-2025.10.exe`. Results are written to `swap` without overwriting.
+`tools/bladeRF-win-installer-2025.10.exe`. Build uses MSVC (x64 Native Tools) or a local Zig
+(`python -m pip install --target tools/compiler ziglang`). Parameters live in `capture_iq.json`.
 
 ## Viewing (Python)
 
