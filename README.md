@@ -18,6 +18,19 @@ Multiple passes can be accumulated in the viewer: each sweep is drawn on top of 
 ones, so signal drift, intermittent transmissions and noise-floor variation become visible
 across time — something a single-pass scanner cannot show.
 
+| | SDRline | Stepped (fast) | Stepped (thorough) |
+|---|---|---|---|
+| **Scanning type** | Wideband panoramic sweep | Standard stepped scanning | Standard stepped scanning |
+| **Dwell per step** | — | 0.5 s | 3 s |
+| **Time per chunk** | ~840 ms (50 MHz) | — | — |
+| Bandwidth | 70–1000 MHz | 70–1000 MHz | 70–1000 MHz |
+| Step / chunk | 50 MHz | 25 kHz | 25 kHz |
+| Steps / chunks | 17 | 37 200 | 37 200 |
+| **Full pass time** | **~14 seconds** | **~5 hours** | **~31 hours** |
+| Passes per hour | ~257 | 0.2 | 0.03 |
+| Missed short signals | no | very likely | very likely |
+| Coherent snapshot | yes | no | no |
+
 ## Capture (C)
 
 `capture_iq.c` records 119 segments (the first 70–100 MHz, the rest 50 MHz each) and saves
