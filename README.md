@@ -78,11 +78,11 @@ calibration and no artificial flattening of the noise floor.
 
 ### Interface
 
-<img src="PIC/02.png" width="800" height="435">
+![Same sweep with signal fills enabled](PIC/02.png)
 
 *Same sweep with signal fills turned on. Each detected signal is shaded between its peak and the rolling-median noise floor.*
 
-<img src="PIC/01.png" width="800" height="435">
+![Full sweep 70–1000 MHz](PIC/01.png)
 
 *Full sweep 70–1000 MHz. Triangle markers (▼) sit at each detected peak; vertical lines drop to the local noise floor. The signal table below lists every signal with its frequency, SNR, and bandwidth columns.*
 
@@ -104,21 +104,23 @@ ranges are green. Each range paints a coloured, labelled band at the top of the 
 Ranges and signatures are edited in a separate window (name/frequencies, parameters, colour,
 a preview of the signal shape) with a dropdown of templates (built-in + your own).
 
-<img src="PIC/05.png" width="800">
+![FM band with signature range](PIC/05.png)
 
 *FM band zoomed in with an FM signature range active (green band label at top). Accumulated sweeps are overlaid in different colours; signals matching the signature are filled and marked.*
 
-<img src="PIC/04.png">
+![Single signal close-up](PIC/04.png)
 
 *Single signal close-up at 426.7 MHz. The hatched fill covers the area between the signal and the noise floor (orange line); the triangle marker sits at the peak.*
 
-<img src="PIC/07.png" width="395" height="435"> <img src="PIC/07_1.png" width="395" height="435">
+![Accumulated sweeps overlaid](PIC/07.png)
+
+![3D diagram of pass accumulation](PIC/07_1.png)
 
 *Accumulation mode: four complete sweeps overlaid on the same signal (~103 MHz), each rendered in its own colour (1–4). Every sweep is a full 70–1000 MHz scan stitched from 17 consecutive 56 MHz chunks captured one after another — not a stepped tuner that dwells on one frequency. Each sweep is a snapshot of the entire band at that moment in time; subsequent sweeps are layered on top without erasing the previous ones, building up a picture of signal stability and drift over time. The dashed line is the median noise floor from the latest sweep.*
 
 ## Detection
 
-<img src="PIC/03.png" width="800" height="435">
+![Noise floor methods compared](PIC/03.png)
 
 *Zoomed view 400–460 MHz comparing three noise floor estimation methods: rolling median (default), Sigma Clipping + MAD, and AsLS. Signals at ~420–430 MHz are clearly resolved above each floor estimate.*
 
