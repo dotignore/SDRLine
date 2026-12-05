@@ -22,3 +22,5 @@ __pycache__/
 /nf_calibrations/
 
 /PIC/*.mp4
+
+/CLAUDE.md
