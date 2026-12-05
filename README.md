@@ -24,8 +24,8 @@ across time — something a single-pass scanner cannot show.
 | **Dwell per step** | — | 0.5 s | 3 s |
 | **Time per chunk** | ~840 ms (50 MHz) | — | — |
 | Bandwidth | 70–1000 MHz | 70–1000 MHz | 70–1000 MHz |
-| Step / chunk | 50 MHz | 25 kHz | 25 kHz |
-| Steps / chunks | 17 | 37 200 | 37 200 |
+| Сhunk / Step | 50 MHz | 25 kHz | 25 kHz |
+| Сhunks / Steps | 17 | 37 200 | 37 200 |
 | **Full pass time** | **~14 seconds** | **~5 hours** | **~31 hours** |
 | Passes per hour | ~257 | 0.2 | 0.03 |
 | Missed short signals | no | very likely | very likely |
