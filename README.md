@@ -33,7 +33,7 @@ across time — something a single-pass scanner cannot show.
 
 ## Capture (C)
 
-`capture_iq.c` records 119 segments (the first 70–100 MHz, the rest 50 MHz each) and saves
+`capture_iq.c` records 17 segments (the first 70–126 MHz, the rest 50 MHz each up to 1000 MHz) and saves
 the raw IQ, spectra, a combined spectrum for the GUI, and a manifest. Parameters live in `capture_iq.json`.
 
 **Quick start** — connect bladeRF, then double-click or run from the project root:
@@ -48,13 +48,13 @@ Results land in `swap/` and `metadata/`.
 Manual steps (PowerShell):
 
 ```powershell
-.\build.ps1              # compile capture_iq.exe (MSVC or Zig)
-.\build\capture_iq.exe  # run capture
+.\sdrline\build.ps1              # compile capture_iq.exe (MSVC or Zig)
+.\sdrline\build\capture_iq.exe  # run capture
 ```
 
 A bladeRF USB driver and a compatible FPGA are required; the installer is
 `tools/bladeRF-win-installer-2025.10.exe`. Build uses MSVC (x64 Native Tools) or a local Zig
-(`python -m pip install --target tools/compiler ziglang`). Parameters live in `capture_iq.json`.
+(`python -m pip install --target tools/compiler ziglang`).
 
 ## Viewing (Python)
 
@@ -77,10 +77,6 @@ removing the step at 100/150/200 MHz, etc. The floor is a rolling median; there 
 calibration and no artificial flattening of the noise floor.
 
 ### Interface
-
-<img src="PIC/03.png" width="800" height="435">
-
-*Zoomed view 400–460 MHz comparing three noise floor estimation methods: rolling median (default), Sigma Clipping + MAD, and AsLS. Signals at ~420–430 MHz are clearly resolved above each floor estimate.*
 
 <img src="PIC/02.png" width="800" height="435">
 
@@ -121,6 +117,10 @@ a preview of the signal shape) with a dropdown of templates (built-in + your own
 *Accumulation mode: four complete sweeps overlaid on the same signal (~103 MHz), each rendered in its own colour (1–4). Every sweep is a full 70–1000 MHz scan stitched from 17 consecutive 56 MHz chunks captured one after another — not a stepped tuner that dwells on one frequency. Each sweep is a snapshot of the entire band at that moment in time; subsequent sweeps are layered on top without erasing the previous ones, building up a picture of signal stability and drift over time. The dashed line is the median noise floor from the latest sweep.*
 
 ## Detection
+
+<img src="PIC/03.png" width="800" height="435">
+
+*Zoomed view 400–460 MHz comparing three noise floor estimation methods: rolling median (default), Sigma Clipping + MAD, and AsLS. Signals at ~420–430 MHz are clearly resolved above each floor estimate.*
 
 Runs on the full 1 kHz grid: median floor, then peaks with `SNR ≥ threshold` above it.
 Adjacent peaks that never drop below the merge level count as one signal, marked at its centre.
