@@ -104,15 +104,15 @@ ranges are green. Each range paints a coloured, labelled band at the top of the 
 Ranges and signatures are edited in a separate window (name/frequencies, parameters, colour,
 a preview of the signal shape) with a dropdown of templates (built-in + your own).
 
-<img src="PIC/05.png" width="435">
+<img src="PIC/05.png" width="800">
 
 *FM band zoomed in with an FM signature range active (green band label at top). Accumulated sweeps are overlaid in different colours; signals matching the signature are filled and marked.*
 
-<img src="PIC/04.png" width="435">
+<img src="PIC/04.png" height="435">
 
 *Single signal close-up at 426.7 MHz. The hatched fill covers the area between the signal and the noise floor (orange line); the triangle marker sits at the peak.*
 
-<img src="PIC/07.png" width="800">
+<img src="PIC/07.png" height="435">
 
 <img src="PIC/07_1.png" width="800">
 
