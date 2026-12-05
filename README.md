@@ -3,15 +3,20 @@
 Survey reception 70–1000 MHz on a bladeRF 2.0 micro: full-sweep stitching, noise-floor
 normalization, signal detection and a spectrum GUI.
 
-Unlike a traditional stepped scanner that tunes to one frequency, records, then moves to the
-next — spending most of its time on empty spectrum — this tool captures the entire band in one
-continuous pass. The SDR tunes through 17 overlapping 56 MHz chunks back-to-back; each chunk
-is recorded as raw IQ and immediately stitched into a single 70–1000 MHz picture. The result
-is a consistent snapshot of the whole band taken within seconds, with no dead time between
-segments. Multiple passes can be accumulated in the viewer: each sweep is drawn on top of the
-previous ones, making signal drift, intermittent transmissions and noise-floor variation
-visible across time.
 Русская версия: [README_ru.md](README_ru.md). Capture format: [CAPTURE_SWEEP.md](CAPTURE_SWEEP.md).
+
+## Why continuous sweep instead of a stepped scanner
+
+A traditional stepped scanner tunes to one frequency, records a chunk, then moves to the next
+— it spends most of its time repositioning and misses any signal that appears between steps.
+
+This tool captures the entire 70–1000 MHz band in one continuous pass: the SDR steps through
+17 overlapping 56 MHz chunks back-to-back, each recorded as raw IQ, then stitched into a
+single consistent picture taken within seconds. No dead time, no missed bursts between steps.
+
+Multiple passes can be accumulated in the viewer: each sweep is drawn on top of the previous
+ones, so signal drift, intermittent transmissions and noise-floor variation become visible
+across time — something a single-pass scanner cannot show.
 
 ## Capture (C)
 
