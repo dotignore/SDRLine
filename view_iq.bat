@@ -1,5 +1,5 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0sdrline"
 if not exist ".venv\Scripts\python.exe" (
     python -m venv --system-site-packages .venv
     if errorlevel 1 goto failed
