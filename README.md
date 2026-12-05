@@ -112,8 +112,7 @@ a preview of the signal shape) with a dropdown of templates (built-in + your own
 
 *Single signal close-up at 426.7 MHz. The hatched fill covers the area between the signal and the noise floor (orange line); the triangle marker sits at the peak.*
 
-![Multiple accumulated sweeps overlaid on one signal](PIC/07.png)
-![Multiple accumulated sweeps overlaid on one signal](PIC/07_1.png)
+<img src="PIC/07.png" width="49%"> <img src="PIC/07_1.png" width="49%">
 
 *Accumulation mode: four complete sweeps overlaid on the same signal (~103 MHz), each rendered in its own colour (1–4). Every sweep is a full 70–1000 MHz scan stitched from 17 consecutive 56 MHz chunks captured one after another — not a stepped tuner that dwells on one frequency. Each sweep is a snapshot of the entire band at that moment in time; subsequent sweeps are layered on top without erasing the previous ones, building up a picture of signal stability and drift over time. The dashed line is the median noise floor from the latest sweep.*
 
