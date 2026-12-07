@@ -46,7 +46,7 @@ startup.begin("Импорт модулей интерфейса и обрабо�
 import noise_methods
 from spectrum_navigation import SpectrumNavigation
 from signal_peaks import detect_peaks
-from signatures import classify_peaks, template_map
+from signatures import classify_peaks, template_map, range_for, sort_ranges
 from signal_table import SignalTable
 from panel_layout import PanelLayout
 from peak_labels import PeakLabels
@@ -82,6 +82,16 @@ PEAK_COLOR = "#83e6b7"
 UNMATCHED_COLOR = "#7c8794"  # серая штриховка для сигналов, не прошедших сигнатуру
 # Цвета «дорисованных» кусочков по проходам накопления (проход 1 — красный, 2 — жёлтый, …).
 PASS_COLORS = ["#ff5c5c", "#ffd34d", "#7ee787", "#b088f9", "#ff9f68", "#4cc9f0", "#ff6b9d"]
+# Выравнивание проходов/линии на общий пол ref0 (align_spectrum_to_floor): вычитаем
+# НИЗКО-перцентильную полку (p12, окно 2 МГц) — она СЛЕДУЕТ за широкими подъёмами пола
+# (per-pass AGC/десенс), горбами формы тракта и СТЫКАМИ сегментов, выравнивая их, но иммунна
+# к узким сигналам (сигналы целы). Полку берём НИЗКИМ перцентилем (p3) = низ шумовой
+# дорожки → после вычитания шум сидит ВЫШЕ ref0 (как в реальном SDR), а не симметрично
+# вокруг, поэтому сигналы не уходят ниже полки. Снизу — только страховочный кламп.
+PCT_FLOOR = 3                  # перцентиль полки: низ шумовой дорожки (следует за полом, не за сигналами)
+PCT_WIN_HZ = 1_000_000         # окно перцентиля (> ширины сигналов, но узкое, чтобы ловить плечи-шолдеры стыков ~1-2 МГц)
+PCT_SMOOTH_HZ = 200_000        # лёгкое сглаживание полки
+FLOOR_CLAMP_SLACK_DB = 0.0     # кламп ровно на полку: ниже полки шума сигнала быть не может (p3=низ дорожки → штатный шум и так выше)
 
 
 def vline_segments(peaks, noise_db):
@@ -140,23 +150,135 @@ def save_signal_report(spectrum, peaks, widths):
         startup.message(f"Не удалось сохранить таблицу сигналов: {exc}")
 
 
-def normalize_noise_floor(psd, step_hz):
+def normalize_noise_floor(psd, step_hz, segment_edges=None):
     """Двухпроходная нормализация полки шума: 30 МГц/10-й перцентиль, затем 2 МГц
     running_median по очищенному спектру. Возвращает (psd_норм, noise_ref, маскировано).
     Спектр не опускается ниже noise_ref. Вынесено для переиспользования в живом обновлении.
+
+    segment_edges — индексы начал 56-МГц сегментов перестройки. Если заданы, полка
+    считается ОТДЕЛЬНО в границах каждого сегмента: иначе окно 30 МГц размазывается
+    через стыки и оставляет широкие «горбы» формы тракта у краёв сегментов. Посегментный
+    расчёт вбирает эти горбы в фон и выравнивает их (реальные узкие сигналы сохраняются).
     """
     from scipy.ndimage import percentile_filter
     psd64 = np.asarray(psd, dtype=np.float64)
-    mask_w = max(3, int(round(30_000_000 / step_hz)) | 1)
-    robust_floor = percentile_filter(psd64, percentile=10, size=mask_w, mode='nearest')
-    mask_signal = psd64 > robust_floor + 6.0
-    idx = np.arange(len(psd64))
-    good = ~mask_signal
-    psd_clean = (np.interp(idx, idx[good], psd64[good]) if good.sum() > 10 else robust_floor)
-    norm_baseline = noise_methods.running_median(psd_clean, step_hz)
+    total = len(psd64)
+    if segment_edges is None:
+        bounds = [0, total]
+    else:
+        bounds = sorted(set([0, total] + [int(e) for e in segment_edges if 0 < int(e) < total]))
+    norm_baseline = np.empty(total, dtype=np.float64)
+    masked = 0
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        seg = psd64[lo:hi]
+        if len(seg) < 3:
+            norm_baseline[lo:hi] = seg
+            continue
+        mask_w = max(3, int(round(30_000_000 / step_hz)) | 1)
+        mask_w = min(mask_w, len(seg) if len(seg) % 2 else len(seg) - 1)
+        robust_floor = percentile_filter(seg, percentile=10, size=mask_w, mode='nearest')
+        mask_signal = seg > robust_floor + 6.0
+        idx = np.arange(len(seg))
+        good = ~mask_signal
+        seg_clean = (np.interp(idx, idx[good], seg[good]) if good.sum() > 10 else robust_floor)
+        norm_baseline[lo:hi] = noise_methods.running_median(seg_clean, step_hz)
+        masked += int(mask_signal.sum())
     noise_ref = float(np.median(norm_baseline))
     out = np.maximum(psd64 - norm_baseline + noise_ref, noise_ref).astype(np.float32)
-    return out, noise_ref, int(mask_signal.sum())
+    return out, noise_ref, masked
+
+
+def _segment_bounds(total, segment_edges):
+    if segment_edges is None:
+        return [0, total]
+    return sorted(set([0, total] + [int(e) for e in segment_edges if 0 < int(e) < total]))
+
+
+def segment_coarse_floor(spectrum_db, step_hz, segment_edges=None,
+                         window_hz=10_000_000, percentile=10):
+    """Грубый фон ПО СЕГМЕНТАМ: низкий перцентиль в широком окне — устойчивый уровень шума
+    НИЖЕ сигналов, следует за формой тракта. Дорогой (percentile_filter), поэтому считается
+    один раз (по среднему) и переиспользуется как порог отсечки сигналов для всех проходов."""
+    from scipy.ndimage import percentile_filter
+    data = np.asarray(spectrum_db, dtype=np.float64)
+    total = len(data)
+    out = np.empty(total, dtype=np.float64)
+    for lo, hi in zip(_segment_bounds(total, segment_edges)[:-1], _segment_bounds(total, segment_edges)[1:]):
+        seg = data[lo:hi]
+        if len(seg) < 3:
+            out[lo:hi] = seg
+            continue
+        cw = max(3, int(round(window_hz / step_hz)) | 1)
+        cw = min(cw, len(seg) if len(seg) % 2 else len(seg) - 1)
+        out[lo:hi] = percentile_filter(seg, percentile=percentile, size=cw, mode='nearest')
+    return out
+
+
+def segment_floor_baseline(spectrum_db, step_hz, segment_edges=None, coarse=None,
+                           clip_db=15.0, smooth_hz=2_000_000):
+    """Гладкая полка шума ПО СЕГМЕНТАМ для ОДНОГО прохода: следует за его собственным уровнем
+    шума и широкими «горбами» формы тракта, игнорируя узкие сигналы.
+
+    Как: отсекаем всё выше (coarse+clip_db) — сильные узкие сигналы срезаются, форма тракта
+    ≤clip_db сохраняется — затем усредняем box-фильтром (uniform_filter1d, O(n), быстро на
+    сетке 1 кГц). Box СЛЕДУЕТ за горбом (окно уже горба), поэтому горб снимается до ~0 дБ.
+    coarse (общий грубый фон из segment_coarse_floor) передаём готовым — дорогой перцентиль
+    не пересчитывается на каждый проход.
+
+    Для слоёв: layer = проход − baseline + ref0. Полка КАЖДОГО прохода ложится на один и тот
+    же ровный уровень ref0 — единая линия шума, — а узкие сигналы остаются выбросами."""
+    from scipy.ndimage import uniform_filter1d
+    data = np.asarray(spectrum_db, dtype=np.float64)
+    total = len(data)
+    if coarse is None:
+        coarse = segment_coarse_floor(data, step_hz, segment_edges)
+    clipped = np.minimum(data, np.asarray(coarse, dtype=np.float64) + clip_db)
+    base = np.empty(total, dtype=np.float64)
+    win = max(1, int(round(smooth_hz / step_hz)))
+    bounds = _segment_bounds(total, segment_edges)
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        seg = clipped[lo:hi]
+        if len(seg) < 3:
+            base[lo:hi] = seg
+            continue
+        base[lo:hi] = uniform_filter1d(seg, size=min(win, len(seg)), mode='nearest')
+    return base
+
+
+def align_spectrum_to_floor(spectrum_db, step_hz, segment_edges, ref0):
+    """Выровнять спектр на общий уровень полки шума ref0, сохранив сигналы. По сегментам:
+
+    1) вычесть НИЗКО-перцентильную полку (PCT_FLOOR, окно PCT_WIN_HZ). Низкий перцентиль в
+       окне шире сигналов, но уже горбов, СЛЕДУЕТ за широкими подъёмами пола (per-pass
+       AGC/десенс — напр. поднятая полка 76–95 у части проходов), за горбами формы тракта и
+       за уровнями по разные стороны СТЫКОВ сегментов → всё это выравнивается; узкие сигналы
+       перцентиль не задирают → сигналы (в т.ч. слабые) сохраняются;
+    2) НЕ центрируем: p3 — это НИЗ дорожки шума, поэтому после вычитания шум сидит ВЫШЕ ref0
+       (как в реальном SDR), сигналы ещё выше, и ничего штатно не уходит ниже полки;
+    3) кламп снизу на полку (ref0 - FLOOR_CLAMP_SLACK_DB, по умолчанию 0): ниже полки шума
+       сигнала быть не может, поэтому провалы-артефакты на КРАЯХ сильных блоков (база поднята
+       внутри блока, у края реальный уровень падает → провал) прижимаются ровно к полке и
+       сливаются с линией пола. Штатный шум это не трогает (p3 → шум и так выше ref0).
+
+    Возвращает выровненный спектр float32 (это то, что рисуется; детекция — на исходном psd)."""
+    from scipy.ndimage import percentile_filter, uniform_filter1d
+    data = np.asarray(spectrum_db, dtype=np.float64)
+    total = len(data)
+    bounds = _segment_bounds(total, segment_edges)
+    w = max(3, int(round(PCT_WIN_HZ / step_hz)) | 1)
+    sm = max(1, int(round(PCT_SMOOTH_HZ / step_hz)))
+    out = np.empty(total, dtype=np.float64)
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        seg = data[lo:hi]
+        if len(seg) < 3:
+            out[lo:hi] = ref0
+            continue
+        ww = min(w, len(seg) if len(seg) % 2 else len(seg) - 1)
+        base = percentile_filter(seg, PCT_FLOOR, size=ww, mode='nearest')
+        base = uniform_filter1d(base, size=min(sm, len(seg)), mode='nearest')
+        out[lo:hi] = seg - base + ref0   # без центрирования: p3 = низ дорожки → шум выше ref0
+    np.maximum(out, ref0 - FLOOR_CLAMP_SLACK_DB, out=out)
+    return out.astype(np.float32)
 
 
 def attach_full_event_logging(fig, ax):
@@ -306,26 +428,93 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     #            (DVB-T 8 МГц, LTE 20 МГц, полосы связи 2–5 МГц).
     # 2й проход: 2 МГц running_median по очищенному спектру → точный фон.
     # Ограничение noise_ref: спектр не опускается ниже полки шума.
+    # Границы 56-МГц сегментов перестройки (индексы начал) — для посегментной полки,
+    # чтобы выровнять «горбы» формы тракта у краёв сегментов, а не считать их сигналом.
+    def _segment_edge_bins():
+        starts = None
+        if spectrum is not None and getattr(spectrum, "segments", None):
+            starts = [s["start_hz"] / 1e6 for s in spectrum.segments]
+        elif spectrum is not None and getattr(spectrum, "segment_starts_mhz", None) is not None:
+            starts = list(spectrum.segment_starts_mhz)
+        if not starts:
+            return None
+        return [int(np.searchsorted(freq, b)) for b in starts]
+    segment_edges = _segment_edge_bins()
     startup.begin("Нормализация полки шума (30 МГц + 2 МГц)")
-    psd, _noise_ref, _masked = normalize_noise_floor(psd, step_hz)
+    raw_psd = np.array(psd, dtype=np.float32)  # исходный held для рисования линии (шум ниже полки)
+    psd, _noise_ref, _masked = normalize_noise_floor(psd, step_hz, segment_edges)
     baseline = np.full_like(psd, _noise_ref)
     if spectrum is not None:
         spectrum.power_db = psd
     startup.end("Нормализация полки шума (30 МГц + 2 МГц)",
                 f"фон {_noise_ref:.1f} dBFS/Hz; маскировано {_masked:,}")
+    # Блэнкинг спуров: на частотах собственных спуров приёмника (из калибровки 50 Ом)
+    # сглаживаем линию спектра до фона — иголки исчезают не только с маркеров, но и с
+    # самой линии (как в SDR++). Применяется и при первой отрисовке, и в живом
+    # обновлении (иначе max-hold вернул бы спайки).
+    def apply_spur_blanking(target_psd):
+        spur = getattr(spectrum, "spur_mhz", None) if spectrum is not None else None
+        if spur is None or not len(spur) or not settings["spur_mask_enabled"]:
+            return 0
+        tol = max(0.0, float(settings["spur_mask_tolerance_khz"])) / 1000.0
+        if tol <= 0:
+            return 0
+        spurs = np.sort(np.asarray(spur, dtype=float))
+        count = len(freq)
+        blanked = 0
+        for s in spurs:
+            lo = int(np.searchsorted(freq, s - tol, "left"))
+            hi = int(np.searchsorted(freq, s + tol, "right")) - 1
+            if hi < lo:
+                continue
+            a = max(lo - 1, 0)
+            b = min(hi + 1, count - 1)
+            if b <= a:
+                continue
+            target_psd[lo:hi + 1] = np.interp(freq[lo:hi + 1], (freq[a], freq[b]),
+                                              (target_psd[a], target_psd[b]))
+            blanked += 1
+        return blanked
+
+    _blanked = apply_spur_blanking(psd)
+    if _blanked:
+        if spectrum is not None:
+            spectrum.power_db = psd
+        startup.message(f"Блэнкинг спуров: сглажено {_blanked} участков")
     # Все параметры детекции берутся из настроек (редактируются в окне «Настройки»).
     def detect_params():
         threshold = float(settings["detection_threshold_db"])
         merge = min(float(settings["merge_above_noise_db"]), threshold)
         settings["merge_above_noise_db"] = merge
+        spur_mhz = getattr(spectrum, "spur_mhz", None) if spectrum is not None else None
+        if not settings["spur_mask_enabled"]:
+            spur_mhz = None
         return dict(side_offset_khz=float(settings["peak_side_offset_khz"]),
                     minimum_prominence_db=float(settings["peak_min_prominence_db"]),
                     minimum_above_noise_db=threshold,
                     merge_above_noise_db=merge,
                     minimum_width_khz=max(0.0, float(settings["minimum_signal_width_khz"])),
-                    bandwidth_rules=settings["signal_band_rules"])
+                    bandwidth_rules=settings["signal_band_rules"],
+                    spur_mhz=spur_mhz,
+                    spur_tolerance_khz=float(settings["spur_mask_tolerance_khz"]))
     params = detect_params()
-    fig.spectrum_display = SpectrumDisplay(ax, freq, psd, baseline,
+
+    def _flatten_line_for_display(arr, ref0):
+        """Выровнять ОТОБРАЖАЕМУЮ усреднённую линию тем же align_spectrum_to_floor, что и
+        проходы: низко-перцентильная полка выравнивает поднятый пол/горбы/стыки, шум центрируется
+        симметрично на полке, сигналы целы, провалы-артефакты срезаются.
+
+        Принимает ИСХОДНЫЙ (ненормализованный) спектр — иначе клампованный psd не даёт шуму
+        уйти ниже пола. ВАЖНО: только для рисования линии; детекция (detect_peaks), значения по
+        курсору и spectrum.power_db работают на нормализованном psd — реальные dBFS/Гц целы."""
+        line = align_spectrum_to_floor(arr, step_hz, segment_edges, ref0)
+        apply_spur_blanking(line)
+        return line
+
+    # Линию рисуем из ИСХОДНОГО held (raw_psd), а не из клампованного psd — чтобы шум был виден
+    # и ниже полки. Детекция ниже по коду работает на нормализованном psd.
+    psd_display = _flatten_line_for_display(raw_psd, _noise_ref)
+    fig.spectrum_display = SpectrumDisplay(ax, freq, psd_display, baseline,
                                            threshold_db=params["minimum_above_noise_db"],
                                            merge_db=params["merge_above_noise_db"])
     median_line = fig.spectrum_display.median_line
@@ -334,50 +523,135 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     threshold_line.set_visible(settings["show_threshold"])
     merge_line = fig.spectrum_display.merge_line
     merge_line.set_visible(settings["show_merge"])
-    # Раскраска «дорисованных» кусочков: цвет кусочка = проход, держащий максимум в точке.
-    # Красим ТОЛЬКО сигналы (над полкой шума), а не шум, и рисуем ЕДИНОЙ LineCollection —
-    # это быстро при любом числе проходов (сотни проходов раньше давали сотни линий и
-    # 20+ секунд на старте). Проход 0 остаётся базовой синей линией.
+    # Отдельные слои проходов: каждый полный проход (17 сегментов 70–1000 МГц) рисуется
+    # своей тонкой полупрозрачной линией своего цвета — видно, как «гуляют» диапазоны от
+    # прохода к проходу. Результирующий УСРЕДНЁННЫЙ слой (held_db из accumulation.npz)
+    # остаётся основной синей линией поверх них. Каждый проход нормализуется той же полкой
+    # шума, что и основная линия, чтобы слои совпадали по уровню.
     from matplotlib.collections import LineCollection
-    from matplotlib.colors import to_rgba_array
-    PASS_PALETTE = to_rgba_array(PASS_COLORS)
-    fig.pass_overlays = []
 
-    _MAX_PASS_SEGMENTS = 6000   # больше → рендер замедляется; при узком зуме всё равно меньше
+    def _short_pass_label(label, index):
+        """Короткая подпись слоя: номер и время из префикса sweep_ГГГГММДД_ЧЧММСС_…"""
+        import re as _re
+        m = _re.match(r"sweep_\d{8}_(\d{2})(\d{2})(\d{2})", str(label))
+        return f"{index + 1}: {m.group(1)}:{m.group(2)}:{m.group(3)}" if m else f"{index + 1}"
 
-    def draw_pass_overlays():
-        if source_pass is None or pass_count <= 1:
-            if getattr(fig, "_pass_collection", None) is not None:
-                fig._pass_collection.set_visible(False)
+    def _load_pass_layers():
+        """(labels, выровненные спектры проходов [K,M]) или None. Чистая функция:
+        читает файл и общие freq/настройки (только чтение) — безопасна в фоновом потоке.
+
+        Выравнивание: вычитаем из каждого прохода ОДНУ гладкую полку, посчитанную по
+        сегментам из среднего по проходам (segment_floor_baseline). Она следует за широкими
+        «горбами» формы тракта и за уровнем шума, а считается отдельно в каждом сегменте —
+        поэтому и горбы (напр. ~85 МГц), и ступеньки на стыках чанков (напр. ~126 МГц)
+        убираются, полки всех проходов ложатся на общий уровень, а узкие спайки сохраняются.
+        (Раньше нормализовали каждый проход по отдельности с clamp — это давало плоские
+        горизонтальные линии и разброс полок; теперь без clamp и с общей полкой.)
+        """
+        try:
+            from persistence import read_pass_layers
+            data = read_pass_layers(METADATA_DIRECTORY)
+        except Exception:  # noqa: BLE001
+            return None
+        if data is None:
+            return None
+        pass_freq, raw, labels = data
+        if (len(pass_freq) != len(freq) or raw.ndim != 2
+                or raw.shape[1] != len(freq) or raw.shape[0] == 0):
+            return None
+        # Полку слоёв привязываем к фону ОСНОВНОЙ линии (baseline).
+        ref0 = float(baseline[0]) if np.size(baseline) else float(np.median(raw.mean(axis=0)))
+        norm = np.empty_like(raw, dtype=np.float32)
+        for i in range(raw.shape[0]):
+            # Каждый проход выравниваем на ref0: низко-перцентильная полка следует за поднятым
+            # полом/горбами/стыками (выравнивает их), шум центрируется симметрично, провалы-
+            # артефакты срезаются. Сигналы (в т.ч. слабые непрерывные) целы.
+            layer = align_spectrum_to_floor(raw[i], step_hz, segment_edges, ref0)
+            apply_spur_blanking(layer)  # те же каталогизированные спуры сглаживаем и на слоях
+            norm[i] = layer
+        return labels, norm
+
+    fig._pass_layers = None            # (labels, norm[K,M]) — последние загруженные проходы
+    fig._pass_layer_collection = None
+    fig._pass_legend = None
+    _PASS_VIEW_BUCKETS = 1600          # столбиков min/max на весь видимый диапазон
+
+    def _pass_view_segments(norm):
+        """Сегменты слоёв, прореженные min/max по ТЕКУЩЕМУ виду — иначе 930k точек на
+        десятки проходов дают десятки секунд на кадр. Берём видимый диапазон и сжимаем
+        каждый проход до ~_PASS_VIEW_BUCKETS «столбиков» min/max: огибающая сохраняет
+        спайки, а точек на два порядка меньше (быстрый рендер при любом зуме)."""
+        K, M = norm.shape
+        left, right = sorted(ax.get_xlim())
+        i0 = max(0, int(np.searchsorted(freq, left)) - 1)
+        i1 = min(M, int(np.searchsorted(freq, right)) + 1)
+        if i1 - i0 < 2:
+            i0, i1 = 0, M
+        span = i1 - i0
+        buckets = max(1, min(_PASS_VIEW_BUCKETS, span // 2))
+        width = span // buckets
+        if width < 2:  # точек в виде уже мало — рисуем как есть
+            xs = freq[i0:i1]
+            return [np.column_stack((xs, norm[k, i0:i1])) for k in range(K)]
+        used = width * buckets
+        xc = np.repeat(freq[i0:i0 + used].reshape(buckets, width)[:, 0], 2)
+        segs = []
+        for k in range(K):
+            yb = norm[k, i0:i0 + used].reshape(buckets, width)
+            yp = np.empty(buckets * 2, dtype=np.float32)
+            yp[0::2] = yb.min(axis=1)
+            yp[1::2] = yb.max(axis=1)
+            segs.append(np.column_stack((xc, yp)))
+        return segs
+
+    def _update_pass_legend(labels, colors):
+        """Компактная легенда «цвет → проход». При большом числе проходов не строим —
+        цвета всё равно повторяются по палитре, а легенда загромождала бы график."""
+        old = fig._pass_legend
+        if old is not None:
+            try:
+                old.remove()
+            except Exception:  # noqa: BLE001
+                pass
+            fig._pass_legend = None
+        if not bool(settings.get("show_pass_layers", True)) or not labels or len(labels) > 16:
             return
-        # Ограничиваемся видимым диапазоном — не строим сегменты за экраном.
-        xleft, xright = ax.get_xlim()
-        in_view = (freq[:-1] >= xleft) & (freq[1:] <= xright)
-        above = psd > baseline + 1.0
-        link = above[:-1] & above[1:] & (source_pass[:-1] > 0) & in_view
-        idx = np.nonzero(link)[0]
-        points = np.column_stack((freq, psd))
-        if len(idx) == 0:
-            if getattr(fig, "_pass_collection", None) is not None:
-                fig._pass_collection.set_visible(False)
+        from matplotlib.lines import Line2D
+        handles = [Line2D([0], [0], color=colors[i], lw=2) for i in range(len(labels))]
+        texts = [_short_pass_label(lbl, i) for i, lbl in enumerate(labels)]
+        leg = ax.legend(handles, texts, loc="upper right", fontsize=6,
+                        framealpha=0.25, facecolor=BACKGROUND_COLOR, edgecolor=GRID_COLOR,
+                        labelcolor=TEXT_COLOR, title="Проходы", title_fontsize=6)
+        if leg is not None and leg.get_title() is not None:
+            leg.get_title().set_color(TEXT_COLOR)
+        fig._pass_legend = leg
+
+    def draw_pass_layers():
+        """Создать/обновить цветные слои проходов и управлять их видимостью."""
+        want = bool(settings.get("show_pass_layers", True))
+        data = fig._pass_layers
+        col = fig._pass_layer_collection
+        if not want or data is None:
+            if col is not None:
+                col.set_visible(False)
+            _update_pass_legend([], [])
             return
-        # Прореживание: при очень плотном сигнале берём равномерную выборку.
-        if len(idx) > _MAX_PASS_SEGMENTS:
-            step = max(1, len(idx) // _MAX_PASS_SEGMENTS)
-            idx = idx[::step]
-        segments = np.stack((points[idx], points[idx + 1]), axis=1)
-        colors = PASS_PALETTE[(source_pass[idx] - 1) % len(PASS_COLORS)]
-        col = getattr(fig, "_pass_collection", None)
+        labels, norm = data
+        segments = _pass_view_segments(norm)
+        colors = [PASS_COLORS[i % len(PASS_COLORS)] for i in range(norm.shape[0])]
         if col is None:
-            col = LineCollection(segments, colors=colors, linewidths=0.9, zorder=3)
+            col = LineCollection(segments, colors=colors, linewidths=0.7, alpha=0.5,
+                                 zorder=1.8, antialiaseds=False)
             ax.add_collection(col, autolim=False)
-            fig._pass_collection = col
+            fig._pass_layer_collection = col
         else:
             col.set_segments(segments)
             col.set_color(colors)
-            col.set_visible(True)
+        col.set_visible(True)
+        _update_pass_legend(labels, colors)
 
-    draw_pass_overlays()
+    fig._pass_layers = _load_pass_layers()
+    draw_pass_layers()
     startup.begin("Поиск пиков, проценты мощности и выбор ширины")
     all_peaks = detect_peaks(freq, psd, baseline, **params)
     flags = classify_peaks(all_peaks, freq, psd, baseline, settings["signatures"],
@@ -397,7 +671,9 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     ax.add_collection(signal_vlines, autolim=False)
     # _all_peaks хранит весь список для viewport-фильтрации в xlim_changed.
     _all_peaks_ref = [peaks]  # изменяемый контейнер — refresh_signals обновляет [0]
-    fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, peaks,
+    _ordered_ranges = sort_ranges(settings["signatures"])
+    _fill_peaks = [p for p in peaks if range_for(p.frequency_mhz, _ordered_ranges) is not None]
+    fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, _fill_peaks,
                                                  color=PEAK_COLOR, visible=settings["show_signal_fill"])
     fig.signal_fills_grey = []
     fig.signal_bands = [*fig.signal_fills_green]
@@ -455,6 +731,22 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
 
     ax.callbacks.connect("xlim_changed", _update_markers_to_xlim)
 
+    # Слои проходов прорежены под текущий вид — при зуме/пане пересобираем их заново,
+    # но не чаще ~8 раз/с, чтобы перетаскивание оставалось плавным.
+    _pass_redraw_last = [0.0]
+
+    def _redraw_pass_layers_on_zoom(_axes=None):
+        if fig._pass_layers is None or not settings.get("show_pass_layers", True):
+            return
+        import time as _t
+        now = _t.perf_counter()
+        if now - _pass_redraw_last[0] < 0.12:
+            return
+        _pass_redraw_last[0] = now
+        draw_pass_layers()
+
+    ax.callbacks.connect("xlim_changed", _redraw_pass_layers_on_zoom)
+
     def refresh_signals(save=True):
         """Перепоиск + сопоставление сигнатур и обновление панели (онлайн)."""
         found = detect_peaks(freq, psd, baseline, **detect_params())
@@ -468,7 +760,9 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         _update_markers_to_xlim()
         for band in fig.signal_bands:
             band.remove()
-        fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, matched,
+        _ordered = sort_ranges(settings["signatures"])
+        _fill_matched = [p for p in matched if range_for(p.frequency_mhz, _ordered) is not None]
+        fig.signal_fills_green = create_signal_fills(ax, freq, psd, baseline, _fill_matched,
                                                      color=PEAK_COLOR, visible=visible_fill)
         fig.signal_fills_grey = []
         fig.signal_bands = [*fig.signal_fills_green]
@@ -487,6 +781,7 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     _VISIBILITY_ONLY_KEYS = {
         "show_peak_labels", "show_signal_fill", "show_median",
         "show_threshold", "show_merge", "show_signal_table", "show_persistence",
+        "show_pass_layers",
     }
 
     def _apply_visibility():
@@ -498,6 +793,7 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         for band_art in fig.signal_bands:
             band_art.set_visible(settings["show_signal_fill"])
         fig.signal_table.enabled = bool(settings["show_signal_table"])
+        draw_pass_layers()  # показать/скрыть отдельные цветные слои проходов
         fig.canvas.draw_idle()
 
     def apply_all(reset_band=False):
@@ -614,20 +910,28 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
 
     fig._live_computing = False   # флаг: фоновый расчёт уже запущен
 
-    def _apply_live_result(new_psd_arr, noise_ref_val, source_arr, count_val):
+    def _apply_live_result(new_psd_arr, noise_ref_val, source_arr, count_val, pass_layers=None,
+                           psd_display_arr=None):
         """Применить результат фонового расчёта к UI (вызывается на main-потоке)."""
         nonlocal psd, baseline, source_pass, pass_count
         try:
             xlim, ylim = ax.get_xlim(), ax.get_ylim()
             psd[:] = new_psd_arr
+            apply_spur_blanking(psd)  # иначе max-hold вернёт спайки спуров на линию
             baseline[:] = noise_ref_val
             source_pass, pass_count = source_arr, int(count_val)
             if spectrum is not None:
                 spectrum.power_db = psd
-            fig.spectrum_display.power = psd
+            # Отрисовываемая линия выровнена сигнал-иммунной полкой (как проходы); psd остаётся
+            # реальным для детекции/курсора. Фон считает её из ИСХОДНОГО held; если не передал —
+            # падаем назад на нормализованный psd (хуже: шум не уйдёт ниже полки, но без сбоя).
+            if psd_display_arr is None:
+                psd_display_arr = _flatten_line_for_display(psd, noise_ref_val)
+            fig.spectrum_display.power = psd_display_arr
             fig.spectrum_display.baseline = baseline
             fig.spectrum_display.update()
-            draw_pass_overlays()
+            fig._pass_layers = pass_layers
+            draw_pass_layers()
             refresh_signals(save=False)
             ax.set_xlim(xlim)
             ax.set_ylim(ylim)
@@ -642,14 +946,21 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     def _compute_live(mtime, held, source, count):
         """Тяжёлый расчёт в фоновом потоке."""
         try:
-            new_psd_arr, noise_ref_val, _ = normalize_noise_floor(held, step_hz)
+            new_psd_arr, noise_ref_val, _ = normalize_noise_floor(held, step_hz, segment_edges)
+            pass_layers = _load_pass_layers()  # обновить отдельные слои проходов тем же тиком
+            # Линию для отрисовки считаем из ИСХОДНОГО held (не из нормализованного new_psd_arr),
+            # в фоне (дорогой перцентиль), чтобы шум был виден и ниже полки и не лагал UI; psd
+            # (new_psd_arr) остаётся реальным для детекции/курсора.
+            psd_display_arr = _flatten_line_for_display(held, noise_ref_val)
             # Запланировать UI-обновление на main-поток через Tk
             tk_widget = getattr(fig.canvas, "get_tk_widget", None)
             if tk_widget is not None:
                 fig.canvas.get_tk_widget().after(
-                    0, lambda: _apply_live_result(new_psd_arr, noise_ref_val, source, count))
+                    0, lambda: _apply_live_result(new_psd_arr, noise_ref_val, source, count,
+                                                  pass_layers, psd_display_arr))
             else:
-                _apply_live_result(new_psd_arr, noise_ref_val, source, count)
+                _apply_live_result(new_psd_arr, noise_ref_val, source, count, pass_layers,
+                                   psd_display_arr)
         except Exception as exc:  # noqa: BLE001
             startup.message(f"Живое обновление (расчёт) пропущено: {exc}")
             fig._live_computing = False
@@ -751,14 +1062,25 @@ def main():
                     raise
                 startup.message(f"Нет полного прохода ({exc}); открываю накопление accumulation.npz")
                 spectrum = synthesize_spectrum(accumulation, METADATA_DIRECTORY)
-            if not args.no_calibration and not spectrum.blended:
-                from nf_calibration import apply_matching_calibration
-                try:
-                    calibration_path = apply_matching_calibration(spectrum)
-                    startup.message(f"Применена калибровка 50 Ом: {calibration_path}")
-                except ValueError as exc:
-                    spectrum.calibration_warning = str(exc)
-                    startup.message(f"ВНИМАНИЕ: {exc} Спектр открыт без коррекции.")
+            if not args.no_calibration:
+                # Top-level import: вьювер запускается из каталога sdrline (view_iq.bat),
+                # где корня репозитория нет в sys.path, поэтому "sdrline.nf_calibration"
+                # не импортируется — берём модуль как локальный.
+                from nf_calibration import (apply_matching_calibration, read_spurs,
+                                            CALIBRATION_FILE)
+                if not spectrum.blended:
+                    try:
+                        calibration_path = apply_matching_calibration(spectrum)
+                        spectrum.spur_mhz = read_spurs(calibration_path)
+                        startup.message(f"Применена калибровка 50 Ом: {calibration_path}")
+                    except ValueError as exc:
+                        spectrum.calibration_warning = str(exc)
+                        startup.message(f"ВНИМАНИЕ: {exc} Спектр открыт без коррекции.")
+                # Маска спуров работает по абсолютным частотам (МГц), поэтому применима
+                # и к склеенному спектру, где саму полку по сигнатуре подобрать нельзя.
+                if getattr(spectrum, "spur_mhz", None) is None or not len(spectrum.spur_mhz):
+                    spectrum.spur_mhz = read_spurs(CALIBRATION_FILE)
+                startup.message(f"Маска спуров: {len(spectrum.spur_mhz)} частот")
             startup.end("Загрузка и склейка полного прохода", f"{len(spectrum.power_db):,} точек")
             fig = create_figure(spectrum.manifest, spectrum=spectrum)
         startup.arm_first_draw(fig, show_summary=not args.no_gui)

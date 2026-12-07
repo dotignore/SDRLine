@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from nf_calibration import apply_calibration, apply_matching_calibration, noise_profile, save_calibration
+from sdrline.nf_calibration import apply_calibration, apply_matching_calibration, noise_profile, save_calibration
 from sweep_spectrum import SweepSpectrum
 
 

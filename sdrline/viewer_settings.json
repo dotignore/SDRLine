@@ -29,19 +29,19 @@
   "show_signal_fill": true,
   "show_signal_table": true,
   "display_band": {
-    "enabled": true,
+    "enabled": false,
     "from_mhz": 70.0,
     "to_mhz": 1000.0
   },
   "show_parameters": {
     "frequency": true,
     "snr": true,
-    "in_band_percent": false,
+    "in_band_percent": true,
     "signal_width": true
   },
-  "show_threshold": true,
-  "show_merge": true,
-  "show_persistence": true,
+  "show_threshold": false,
+  "show_merge": false,
+  "show_persistence": false,
   "persistence_passes": 6,
   "signatures": [
     {
@@ -72,7 +72,13 @@
       "width_min_khz": 1.0,
       "width_max_khz": 25.0,
       "min_level_db": 3.0,
-      "max_level_db": null
+      "max_level_db": null,
+      "xdb_level_db": null,
+      "xdb_min_khz": null,
+      "xdb_max_khz": null,
+      "occupied_beta_percent": null,
+      "occupied_min_khz": null,
+      "occupied_max_khz": null
     },
     {
       "name": "NFM 12,5 \u043a\u0413\u0446",
@@ -80,7 +86,13 @@
       "width_min_khz": 6.0,
       "width_max_khz": 18.0,
       "min_level_db": 3.0,
-      "max_level_db": null
+      "max_level_db": null,
+      "xdb_level_db": null,
+      "xdb_min_khz": null,
+      "xdb_max_khz": null,
+      "occupied_beta_percent": null,
+      "occupied_min_khz": null,
+      "occupied_max_khz": null
     },
     {
       "name": "FM",
@@ -88,7 +100,19 @@
       "width_min_khz": 120.0,
       "width_max_khz": 230.0,
       "min_level_db": 6.0,
-      "max_level_db": null
+      "max_level_db": null,
+      "xdb_level_db": null,
+      "xdb_min_khz": null,
+      "xdb_max_khz": null,
+      "occupied_beta_percent": null,
+      "occupied_min_khz": null,
+      "occupied_max_khz": null
     }
-  ]
+  ],
+  "detection_threshold_db": 3.0,
+  "spur_mask_enabled": true,
+  "spur_mask_tolerance_khz": 5.0,
+  "peak_min_prominence_db": 1.0,
+  "peak_side_offset_khz": 6.25,
+  "show_pass_layers": true
 }

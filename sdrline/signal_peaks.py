@@ -109,7 +109,8 @@ def level_crossing_frequency(f, excess, level, inside, outside):
 
 def detect_peaks(frequency_mhz, spectrum_db, noise_db, side_offset_khz=6.25,
                  minimum_prominence_db=1.0, minimum_above_noise_db=0.0, bandwidths_khz=None,
-                 bandwidth_rules=None, merge_above_noise_db=0.0, minimum_width_khz=0.0):
+                 bandwidth_rules=None, merge_above_noise_db=0.0, minimum_width_khz=0.0,
+                 spur_mhz=None, spur_tolerance_khz=0.0):
     """Один сигнал = один маркер по центру участка выше полки+merge.
 
     Детекция: пик должен превышать полку на `minimum_above_noise_db` (+3 дБ).
@@ -129,7 +130,7 @@ def detect_peaks(frequency_mhz, spectrum_db, noise_db, side_offset_khz=6.25,
         raise ValueError("Нужны конечные массивы одинаковой длины с возрастающей частотой.")
     if (side_offset_khz <= 0 or minimum_prominence_db < 0 or minimum_above_noise_db < 0
             or merge_above_noise_db < 0 or merge_above_noise_db > minimum_above_noise_db
-            or minimum_width_khz < 0):
+            or minimum_width_khz < 0 or spur_tolerance_khz < 0):
         raise ValueError("Недопустимые параметры поиска пиков.")
     side_offset_mhz = side_offset_khz / 1000.0
     rules = parse_bandwidth_rules(bandwidth_rules if bandwidth_rules is not None else
@@ -197,5 +198,18 @@ def detect_peaks(frequency_mhz, spectrum_db, noise_db, side_offset_khz=6.25,
                                  percentages.get(legacy_widths[0]), percentages.get(legacy_widths[2]),
                                  tuple(percentages.items()),
                                  tuple((r["width_khz"], r["min_percent"], r["max_percent"]) for r in rules)))
+    # Маска спуров: убрать пики на частотах собственных спуров приёмника,
+    # снятых с нагрузкой 50 Ом (детерминированные birdies, а не эфир).
+    if spur_mhz is not None and spur_tolerance_khz > 0 and peaks:
+        spurs = np.asarray(spur_mhz, dtype=float)
+        spurs = np.sort(spurs[np.isfinite(spurs)])
+        if len(spurs):
+            tol = spur_tolerance_khz / 1000.0
+            centers = np.array([p.frequency_mhz for p in peaks])
+            pos = np.searchsorted(spurs, centers)
+            left = np.clip(pos - 1, 0, len(spurs) - 1)
+            right = np.clip(pos, 0, len(spurs) - 1)
+            near = (np.abs(spurs[left] - centers) <= tol) | (np.abs(spurs[right] - centers) <= tol)
+            peaks = [p for p, drop in zip(peaks, near) if not drop]
     peaks.sort(key=lambda p: p.frequency_mhz)
     return peaks

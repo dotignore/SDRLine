@@ -10,7 +10,7 @@ for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, 'reconfigure'):
         stream.reconfigure(encoding='utf-8', errors='replace')
 
-from nf_calibration import CALIBRATION_FILE, _signature, save_calibration
+from sdrline.nf_calibration import CALIBRATION_FILE, _signature, save_calibration
 from sweep_spectrum import load_sweep, select_sweep
 
 ROOT = Path(__file__).resolve().parent
@@ -18,9 +18,16 @@ CALIBRATION_PASSES = 3
 
 
 def main():
-    print('Калибровка: подключите нагрузку 50 Ом к используемому RX-входу.', flush=True)
     try:
         settings = json.loads((ROOT / 'capture_iq.json').read_text(encoding='utf-8-sig'))
+        channel = settings.get('rx_channel_index', 0)
+        connector = {0: 'RX1', 1: 'RX2'}.get(channel, f'RX channel {channel}')
+        print(f'Calibration: connect a 50-ohm load to the RX input in use ({connector}).', flush=True)
+        try:
+            input(f'Screw the 50-ohm terminator onto {connector}, remove the antenna, '
+                  'then press Enter to start the calibration (Ctrl+C to cancel)...')
+        except EOFError:
+            pass
         # Calibrate the gain actually used for the latest recording. The
         # receiver may have reduced it during the antenna headroom check.
         data_dir = Path(settings['output_root_directory'])

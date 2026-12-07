@@ -10,6 +10,8 @@ DEFAULTS = {
     "detection_threshold_db": 3.0,
     "merge_above_noise_db": 0.5,
     "minimum_signal_width_khz": 8.0,
+    "spur_mask_enabled": True,          # глушить пики на частотах спуров из калибровки 50 Ом
+    "spur_mask_tolerance_khz": 5.0,     # допуск совпадения частоты пика со спуром
     "peak_min_prominence_db": 1.0,
     "peak_side_offset_khz": 6.25,
     "signatures": [],
@@ -27,6 +29,7 @@ DEFAULTS = {
     "show_signal_fill": True,
     "show_signal_table": True,
     "show_persistence": False,       # накопление по проходам (max-hold с раскраской)
+    "show_pass_layers": True,        # рисовать каждый проход отдельным цветным слоем
     "persistence_passes": 6,         # сколько последних проходов объединять
     "display_band": {"enabled": False, "from_mhz": 70.0, "to_mhz": 1000.0},
     "show_parameters": {"frequency": True, "snr": True, "in_band_percent": True,
@@ -90,9 +93,13 @@ def load_settings(path):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 5 <= value <= 32:
                 settings[key] = value
         elif key in ("show_peak_labels", "show_signal_table", "show_median",
-                     "show_threshold", "show_merge", "show_signal_fill", "show_persistence"):
+                     "show_threshold", "show_merge", "show_signal_fill", "show_persistence",
+                     "show_pass_layers", "spur_mask_enabled"):
             if isinstance(value, bool):
                 settings[key] = value
+        elif key == "spur_mask_tolerance_khz":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1000:
+                settings[key] = float(value)
         elif key == "persistence_passes":
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= 50:
                 settings[key] = int(value)

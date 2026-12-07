@@ -36,11 +36,19 @@ def read_manifest(path):
         raise ValueError(f'Sweep is not complete: {path}')
     if len(segments) != header['planned_segments'] or len(segments) != summary['completed_segments']:
         raise ValueError(f'Wrong segment count: {path}')
-    edge = header['start_hz']
+    # Сегменты идут в порядке захвата с возрастающим start_hz и покрывают [start,stop]
+    # без дыр. ПЕРЕКРЫТИЕ разрешено (start_hz <= уже покрытой границы) — для блендинга
+    # швов по РЧ (segment_step_hz < segment_width_hz в захвате). Дыры и неверный порядок
+    # запрещены. При шаге = ширине перекрытия нет — поведение прежнее (стык-в-стык).
+    edge = header['start_hz']       # самая правая уже покрытая частота
+    prev_start = -1
     for index, row in enumerate(segments, 1):
-        if row['index'] != index or row['start_hz'] != edge or row['stop_hz'] <= edge:
-            raise ValueError(f'Gap, overlap or wrong segment order: {path}')
-        edge = row['stop_hz']
+        if row['index'] != index or row['start_hz'] <= prev_start or row['stop_hz'] <= row['start_hz']:
+            raise ValueError(f'Wrong segment order: {path}')
+        if row['start_hz'] > edge:
+            raise ValueError(f'Gap between segments: {path}')
+        prev_start = row['start_hz']
+        edge = max(edge, row['stop_hz'])
     if edge != header['stop_hz']:
         raise ValueError(f'Missing end of sweep: {path}')
     return header, segments
@@ -231,16 +239,87 @@ def _overlap_spectra(root, header, segments, path, recompute, progress):
     return offsets, power
 
 
+def blend_overlapping_psd(header, segments, step, segment_psds_db, spur_reject_db=6.0):
+    """Склейка ПЕРЕКРЫВАЮЩИХСЯ сегментов из готовых PSD (без IQ).
+
+    Каждый сегмент пишется на свою РЧ-полосу; при segment_step_hz < segment_width_hz
+    соседние полосы перекрываются. В перекрытии одну частоту меряют ДВА тюнинга: у одного
+    она ближе к центру (чисто), у другого — у края (спад фильтра). Кроссфейд raised-cosine
+    по ЛИНЕЙНОЙ мощности плавно переводит от левого сегмента к правому, поэтому спад краёв
+    (швы/«плавники») тонет в более чистом соседе. Где два замера сильно расходятся локально
+    (зеркало/спур в одном тюнинге) — берём меньший. Возвращает PSD (дБ) на общей сетке
+    [start,stop) с шагом step. Перекрытия только попарные (step > width/2).
+    """
+    start_hz = header['start_hz']
+    total = (header['stop_hz'] - start_hz) // step
+    out = np.full(total, np.nan, dtype=np.float64)
+    order = sorted(range(len(segments)), key=lambda i: segments[i]['start_hz'])
+    placed_hi = 0
+    for pos, i in enumerate(order):
+        row = segments[i]
+        db = np.asarray(segment_psds_db[i], dtype=np.float64)
+        lo = (row['start_hz'] - start_hz) // step
+        hi = lo + len(db)
+        if pos == 0 or lo >= placed_hi:          # нет перекрытия с уже уложенным
+            out[lo:hi] = db
+            placed_hi = max(placed_hi, hi)
+            continue
+        ov_lo, ov_hi = lo, min(hi, placed_hi)    # зона перекрытия с предыдущим
+        n = ov_hi - ov_lo
+        if n > 0:
+            weight = 0.5 - 0.5 * np.cos(np.pi * (np.arange(n) + 0.5) / n)  # 0->1 слева направо
+            left = np.power(10.0, out[ov_lo:ov_hi] / 10.0)     # уже уложенный (левый сосед)
+            right = np.power(10.0, db[:n] / 10.0)              # этот сегмент в перекрытии
+            combined = left * (1 - weight) + right * weight
+            if spur_reject_db > 0 and n >= 5:
+                lower_env = np.minimum(left, right)
+                disagree = 10 * np.log10(np.maximum(left, right) / np.maximum(lower_env, 1e-30))
+                local = median_filter(disagree, size=min(51, n), mode='nearest')
+                combined = np.where(disagree - local > spur_reject_db, lower_env, combined)
+            out[ov_lo:ov_hi] = 10 * np.log10(np.maximum(combined, 1e-30))
+        if hi > placed_hi:                        # неперекрытый хвост этого сегмента
+            out[placed_hi:hi] = db[placed_hi - lo:]
+        placed_hi = max(placed_hi, hi)
+    if not np.isfinite(out).all():
+        raise ValueError('Overlapping stitch left gaps on the grid')
+    return out.astype(np.float32)
+
+
+def _load_sweep_overlapped(path, root, header, segments, step, recompute, progress):
+    """Путь склейки для сегментов с РЧ-перекрытием: читаем PSD каждого и блендим из PSD."""
+    seg_psds = []
+    for row in segments:
+        values, source = _segment_psd(root, header, row, recompute, None)
+        seg_psds.append(values)
+        if progress and (row['index'] == 1 or row['index'] % 10 == 0 or row['index'] == len(segments)):
+            progress(f'Block {row["index"]}/{len(segments)}: '
+                     f'{row["start_hz"]/1e6:g}..{row["stop_hz"]/1e6:g} MHz; {source}')
+    psd = blend_overlapping_psd(header, segments, step, seg_psds)
+    total = (header['stop_hz'] - header['start_hz']) // step
+    frequency_hz = header['start_hz'] + (np.arange(total, dtype=np.float64) + .5) * step
+    if progress:
+        progress(f'Blended {len(segments)-1} overlaps from PSD (RF overlap between chunks); '
+                 f'no raw IQ needed')
+    return SweepSpectrum(frequency_hz / 1e6, psd, step, (), path, header, tuple(segments), blended=True)
+
+
 def load_sweep(data_directory, metadata_directory, manifest=None, recompute=False, progress=None, blend=True):
     path, root, header, segments = select_sweep(data_directory, metadata_directory, manifest, progress)
     step = int(header['grid_hz'])
     if step <= 0 or header['psd_dtype'] != 'float32_le' or header['psd_unit'] != 'dBFS/Hz':
         raise ValueError('Unsupported spectrum grid or format')
+    if progress:
+        progress(f'Sweep: {path.name}; {len(segments)} blocks; '
+                 f'{header["start_hz"]/1e6:g}..{header["stop_hz"]/1e6:g} MHz')
+    # РЧ-перекрытие сегментов (segment_step_hz < segment_width_hz в захвате): блендим швы из
+    # PSD. Делаем это ВСЕГДА при перекрытии (даже blend=False): конкатенация стык-в-стык тут
+    # невозможна — длины не сойдутся. При стыке-в-стык перекрытия нет — прежний путь ниже.
+    if any(segments[i]['stop_hz'] > segments[i + 1]['start_hz']
+           for i in range(len(segments) - 1)):
+        return _load_sweep_overlapped(path, root, header, segments, step, recompute, progress)
     total = (header['stop_hz']-header['start_hz']) // step
     psd = np.empty(total, dtype=np.float32)
     slices, offset = [], 0
-    if progress:
-        progress(f'Sweep: {path.name}; {len(segments)} blocks; {header["start_hz"]/1e6:g}..{header["stop_hz"]/1e6:g} MHz')
     windows = overlap_windows(header, segments) if blend else []
     if windows:
         offsets, linear_power = _overlap_spectra(root, header, segments, path, recompute, progress)

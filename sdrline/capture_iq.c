@@ -11,7 +11,15 @@
 #include <direct.h>
 #include <io.h>
 #include <errno.h>
+#include <signal.h>
 #include <cJSON.h>
+
+/* Ctrl+C sets this; the repeat loop finishes the current step and exits. */
+static volatile sig_atomic_t stop_requested=0;
+static BOOL WINAPI console_ctrl_handler(DWORD type){
+    if(type==CTRL_C_EVENT||type==CTRL_BREAK_EVENT||type==CTRL_CLOSE_EVENT){stop_requested=1;return TRUE;}
+    return FALSE;
+}
 
 /* Settings are loaded from capture_iq.json before any hardware access.
  * Frequencies: Hz; time: ms; gain: dB. IQ stays at the full sample rate. */
@@ -21,6 +29,7 @@ static uint64_t start_frequency_hz;
 static uint64_t stop_frequency_hz;
 static uint64_t first_segment_width_hz;
 static uint64_t segment_width_hz;
+static uint64_t segment_step_hz;   /* шаг старта сегмента; 0 => = segment_width_hz (стык-в-стык, без перекрытия) */
 static unsigned int sample_rate_hz;
 static unsigned int analog_bandwidth_hz;
 static int rx_gain_db;
@@ -73,6 +82,7 @@ static const config_setting config_settings[]={
     {"stop_frequency_hz", CFG_U64, &stop_frequency_hz},
     {"first_segment_width_hz", CFG_U64, &first_segment_width_hz},
     {"segment_width_hz", CFG_U64, &segment_width_hz},
+    {"segment_step_hz", CFG_U64, &segment_step_hz},
     {"sample_rate_hz", CFG_U32, &sample_rate_hz},
     {"analog_bandwidth_hz", CFG_U32, &analog_bandwidth_hz},
     {"rx_gain_db", CFG_INT, &rx_gain_db},
@@ -212,6 +222,11 @@ static int validate_config(void){
     if(!sample_rate_hz||sample_rate_hz>61440000||!analog_bandwidth_hz||analog_bandwidth_hz>56000000||analog_bandwidth_hz>sample_rate_hz||segment_width_hz>analog_bandwidth_hz||first_segment_width_hz>analog_bandwidth_hz)return config_error("bandwidth/sample_rate_hz","require useful widths <= analog bandwidth <= sample rate <= 61440000; analog bandwidth <= 56000000");
     if(rx_channel_index!=0)return config_error("rx_channel_index","this RX_X1 capture supports RX1 only (index 0)");
     if(!spectrum_grid_hz||start_frequency_hz%spectrum_grid_hz||stop_frequency_hz%spectrum_grid_hz||first_segment_width_hz%spectrum_grid_hz||segment_width_hz%spectrum_grid_hz)return config_error("spectrum_grid_hz","must be positive and divide the RF boundaries and widths exactly");
+    if(first_segment_width_hz!=segment_width_hz)return config_error("first_segment_width_hz","must equal segment_width_hz (uniform segments required for overlap planning)");
+    if(segment_step_hz){
+        if(segment_step_hz%spectrum_grid_hz)return config_error("segment_step_hz","must divide the spectrum grid exactly");
+        if(segment_step_hz>segment_width_hz||2*segment_step_hz<=segment_width_hz)return config_error("segment_step_hz","require segment_width_hz/2 < segment_step_hz <= segment_width_hz (pairwise RF overlap)");
+    }
     if(fft_size<2||fft_size>1048576||(fft_size&(fft_size-1))||!fft_hop_samples||fft_hop_samples>fft_size)return config_error("fft_size/fft_hop_samples","FFT must be a power of two in 2..1048576; hop must be in 1..FFT size");
     uint64_t count=(uint64_t)sample_rate_hz*capture_duration_ms/1000;
     uint64_t warmup=(uint64_t)sample_rate_hz*warmup_duration_ms/1000;
@@ -369,25 +384,38 @@ done:
     if(result&&created)remove(path);
     free(work);free(power);free(window);return result;
 }
-static uint64_t next_boundary(uint64_t low,unsigned int index) {
-    uint64_t width=index==0?first_segment_width_hz:segment_width_hz;
-    return stop_frequency_hz-low<width?stop_frequency_hz:low+width;
+/* Segment plan with optional RF overlap. Coverage advances by segment_step_hz
+ * (0 => segment_width_hz: edge-to-edge, no overlap). Each segment writes its full
+ * segment_width_hz band (clamped to stop) centred on its own written range; with
+ * step < width adjacent segments OVERLAP by (width-step) so the stitcher can blend
+ * seams instead of butting two filter-edge measurements together. Uniform segments
+ * (first_segment_width_hz == segment_width_hz, enforced in validate_config). */
+static uint64_t segment_step(void) {
+    return segment_step_hz?segment_step_hz:segment_width_hz;
+}
+static bool plan_segment(unsigned int index,uint64_t *plow,uint64_t *phigh,uint64_t *pcenter) {
+    uint64_t low=start_frequency_hz+(uint64_t)index*segment_step();
+    if(low>=stop_frequency_hz)return false;
+    uint64_t high=stop_frequency_hz-low<segment_width_hz?stop_frequency_hz:low+segment_width_hz;
+    if(plow)*plow=low;if(phigh)*phigh=high;if(pcenter)*pcenter=low+(high-low)/2;
+    return true;
 }
 static unsigned int segment_count(void) {
-    unsigned int n=0;for(uint64_t low=start_frequency_hz;low<stop_frequency_hz;n++)low=next_boundary(low,n);
+    unsigned int n=0;uint64_t low,high,center;
+    while(plan_segment(n,&low,&high,&center)){n++;if(high>=stop_frequency_hz)break;}
     return n;
 }
 static void print_plan(void) {
-    unsigned int n=0;
-    for(uint64_t low=start_frequency_hz;low<stop_frequency_hz;n++){
-        uint64_t high=next_boundary(low,n),center=low+(high-low)/2;
+    unsigned int total=segment_count();uint64_t low,high,center,written=0;
+    for(unsigned int index=0;index<total;index++){
+        plan_segment(index,&low,&high,&center);written+=(high-low)/spectrum_grid_hz;
         printf("%03u [%.6f, %.6f) MHz center=%.6f MHz crop_left=%.6f MHz crop_right=%.6f MHz\n",
-               n+1,low/1e6,high/1e6,center/1e6,
+               index+1,low/1e6,high/1e6,center/1e6,
                (sample_rate_hz-(high-low))/2e6,(sample_rate_hz-(high-low))/2e6);
-        low=high;
     }
-    printf("Segments=%u grid=%u Hz total_bins=%" PRIu64 "\n",n,spectrum_grid_hz,
-           (stop_frequency_hz-start_frequency_hz)/spectrum_grid_hz);
+    printf("Segments=%u step=%" PRIu64 " Hz width=%" PRIu64 " Hz overlap=%" PRIu64 " Hz grid=%u Hz grid_bins=%" PRIu64 " written_bins=%" PRIu64 "\n",
+           total,segment_step(),segment_width_hz,segment_width_hz-segment_step(),spectrum_grid_hz,
+           (stop_frequency_hz-start_frequency_hz)/spectrum_grid_hz,written);
 }
 static unsigned int iq_peak_component(const int16_t *iq,uint64_t count,uint64_t *rails) {
     unsigned int peak=0;*rails=0;
@@ -419,15 +447,17 @@ static int self_test(void) {
     {const int16_t rail_test[]={-2048,2047,-1024,1024};uint64_t rails=0;
      ok=ok&&iq_peak_component(rail_test,2,&rails)==2048&&rails==2;
      ok=ok&&iq_peak_component(iq,fft_size,&rails)<=1024&&rails==0;}
-    uint64_t last=start_frequency_hz,total=0;unsigned int n=0;
-    for(;last<stop_frequency_hz;n++){
-        uint64_t high=next_boundary(last,n);total+=(high-last)/spectrum_grid_hz;last=high;
+    unsigned int n=segment_count();uint64_t last=0,written=0,covered=start_frequency_hz;bool contiguous=true;
+    for(unsigned int index=0;index<n;index++){
+        uint64_t low,high,center;plan_segment(index,&low,&high,&center);
+        if(low>covered)contiguous=false;                 /* дыра в покрытии */
+        written+=(high-low)/spectrum_grid_hz;
+        if(high>covered)covered=high;last=high;
     }
-    uint64_t span=stop_frequency_hz-start_frequency_hz;
-    uint64_t expected_segments=span<=first_segment_width_hz?1:1+(span-first_segment_width_hz+segment_width_hz-1)/segment_width_hz;
-    uint64_t expected_bins=span/spectrum_grid_hz;
-    ok=ok&&n==expected_segments&&last==stop_frequency_hz&&total==expected_bins;
-    log_message("SELF TEST %s: FFT positive-frequency tone=%u; Parseval; %u adjacent intervals; %" PRIu64 " bins",ok?"PASS":"FAIL",peak,n,total);
+    uint64_t span=stop_frequency_hz-start_frequency_hz,step=segment_step();
+    uint64_t expected_segments=span<=segment_width_hz?1:1+(span-segment_width_hz+step-1)/step;
+    ok=ok&&n==expected_segments&&last==stop_frequency_hz&&contiguous&&covered==stop_frequency_hz&&written>=span/spectrum_grid_hz;
+    log_message("SELF TEST %s: FFT positive-frequency tone=%u; Parseval; %u segments; %" PRIu64 " written bins (overlap=%" PRIu64 " Hz)",ok?"PASS":"FAIL",peak,n,written,segment_width_hz-step);
     free(iq);free(work);return ok?EXIT_SUCCESS:EXIT_FAILURE;
 }
 
@@ -435,14 +465,17 @@ int main(int argc,char **argv) {
     QueryPerformanceFrequency(&timer_frequency);QueryPerformanceCounter(&timer_start);
     setvbuf(stderr,NULL,_IONBF,0);
     unsigned int limit=UINT_MAX;const char *requested_config=NULL;
-    bool plan_only=false,test_only=false;
+    bool plan_only=false,test_only=false,repeat=false;int fixed_gain=INT_MIN;
     for(int i=1;i<argc;i++){
         if(!strcmp(argv[i],"--config")&&i+1<argc)requested_config=argv[++i];
         else if(!strcmp(argv[i],"--plan"))plan_only=true;
         else if(!strcmp(argv[i],"--self-test"))test_only=true;
+        else if(!strcmp(argv[i],"--repeat"))repeat=true;
         else if(!strcmp(argv[i],"--limit")&&i+1<argc){char *end;errno=0;unsigned long v=strtoul(argv[++i],&end,10);if(errno||!argv[i][0]||argv[i][0]=='-'||*end||v==0||v>UINT_MAX){fprintf(stderr,"Invalid --limit\n");return EXIT_FAILURE;}limit=(unsigned int)v;}
-        else{fprintf(stderr,"Usage: capture_iq.exe [--config PATH] [--plan | --self-test | --limit N]\n");return EXIT_FAILURE;}
+        else if(!strcmp(argv[i],"--fixed-gain")&&i+1<argc){char *end;errno=0;long v=strtol(argv[++i],&end,10);if(errno||!argv[i][0]||*end){fprintf(stderr,"Invalid --fixed-gain\n");return EXIT_FAILURE;}fixed_gain=(int)v;}
+        else{fprintf(stderr,"Usage: capture_iq.exe [--config PATH] [--plan | --self-test | --limit N] [--fixed-gain dB] [--repeat]\n");return EXIT_FAILURE;}
     }
+    SetConsoleCtrlHandler(console_ctrl_handler,TRUE);
     if(plan_only&&test_only){log_message("ERROR choose --plan or --self-test");return EXIT_FAILURE;}
     if(load_config(requested_config)<0||validate_config()<0)return EXIT_FAILURE;
     if(plan_only){print_plan();return EXIT_SUCCESS;}
@@ -499,17 +532,16 @@ int main(int argc,char **argv) {
      * never independently at each tuning (which changes measured levels). */
     int sweep_gain=rx_gain_db;
     double common_min=-1e9,common_max=1e9;
-    unsigned int planned_index=0;
-    for(uint64_t low=start_frequency_hz;low<stop_frequency_hz;){
-        uint64_t high=next_boundary(low,planned_index);
+    for(unsigned int index=0;index<segment_count();index++){
+        uint64_t low,high,center;plan_segment(index,&low,&high,&center);
         const struct bladerf_range *range=NULL;
-        if(check(bladerf_set_frequency(dev,channel,low+(high-low)/2),"Gain preflight tune")<0||
+        if(check(bladerf_set_frequency(dev,channel,center),"Gain preflight tune")<0||
            check(bladerf_get_gain_range(dev,channel,&range),"Gain preflight range")<0)goto cleanup;
         common_min=fmax(common_min,range->min*range->scale);
         common_max=fmin(common_max,range->max*range->scale);
-        low=high;++planned_index;
     }
-    if(clamp_gain_to_device_max&&sweep_gain>common_max)sweep_gain=(int)floor(common_max);
+    if(fixed_gain!=INT_MIN)sweep_gain=fixed_gain;
+    else if(clamp_gain_to_device_max&&sweep_gain>common_max)sweep_gain=(int)floor(common_max);
     if(sweep_gain<common_min||sweep_gain>common_max){
         log_message("ERROR requested gain %d dB; common sweep range %.3f..%.3f dB",rx_gain_db,common_min,common_max);
         goto cleanup;
@@ -521,12 +553,16 @@ int main(int argc,char **argv) {
      * every tuning: never AGC per block, never rescale IQ/PSD afterwards.
      * A half-scale component peak leaves about 6 dB of ADC headroom. */
     bool gain_verified=false;
-    log_message("HEADROOM preflight: test every tuning, target IQ component peak <= 1024/2048");
+    if(fixed_gain!=INT_MIN){
+        log_message("HEADROOM skipped: fixed recording gain=%d dB (--fixed-gain) across all %u tunings",sweep_gain,segment_count());
+        gain_verified=true;
+    }
+    else log_message("HEADROOM preflight: test every tuning, target IQ component peak <= 1024/2048");
     while(!gain_verified){
-        unsigned int index=0,worst_peak=0;bool overloaded=false;
-        for(uint64_t low=start_frequency_hz;low<stop_frequency_hz;){
-            uint64_t high=next_boundary(low,index),timestamp=0,rails=0;
-            if(check(bladerf_set_frequency(dev,channel,low+(high-low)/2),"Headroom tune")<0||
+        unsigned int worst_peak=0;bool overloaded=false;
+        for(unsigned int index=0;index<segment_count();index++){
+            uint64_t low,high,center,timestamp=0,rails=0;plan_segment(index,&low,&high,&center);
+            if(check(bladerf_set_frequency(dev,channel,center),"Headroom tune")<0||
                check(bladerf_set_gain(dev,channel,sweep_gain),"Headroom gain")<0)goto cleanup;
             if(configure_usb_io(dev)<0)goto cleanup;
             if(check(bladerf_sync_config(dev,BLADERF_RX_X1,sample_format,stream_num_buffers,stream_buffer_samples,stream_num_transfers,timeout_ms),"Headroom stream")<0||
@@ -545,7 +581,6 @@ int main(int argc,char **argv) {
             if(peak>worst_peak)worst_peak=peak;
             log_message("HEADROOM block=%u/%u gain=%d peak=%u/2048 rail_components=%" PRIu64,index+1,segment_count(),sweep_gain,peak,rails);
             if(peak>1024){overloaded=true;break;}
-            low=high;++index;
         }
         if(!overloaded){gain_verified=true;break;}
         int lower_gain=sweep_gain-6;
@@ -554,10 +589,24 @@ int main(int argc,char **argv) {
         log_message("HEADROOM peak=%u: reduce gain for ENTIRE sweep %d -> %d dB and recheck all tunings",worst_peak,sweep_gain,lower_gain);
         sweep_gain=lower_gain;
     }
-    log_message("HEADROOM PASS: fixed recording gain=%d dB across all %u tunings",sweep_gain,segment_count());
+    if(fixed_gain==INT_MIN)log_message("HEADROOM PASS: fixed recording gain=%d dB across all %u tunings",sweep_gain,segment_count());
+    {char gain_path[512];snprintf(gain_path,sizeof(gain_path),"%s/last_gain.txt",metadata_directory);
+     FILE *gf=fopen(gain_path,"w");if(gf){fprintf(gf,"%d\n",sweep_gain);fclose(gf);}}
+    char stitched_path[512],stitched_name[512];
+    bool first_sweep=true;
+    /* --repeat: keep the device open and record sweep after sweep until Ctrl+C,
+     * giving each its own run_prefix so accumulate.py treats it as a new pass. */
+    while(!stop_requested){
+    if(!first_sweep){
+        GetLocalTime(&wall);
+        snprintf(run_prefix,sizeof(run_prefix),"%s_%04u%02u%02u_%02u%02u%02u_%03u_%lu",output_directory_prefix,
+                 wall.wYear,wall.wMonth,wall.wDay,wall.wHour,wall.wMinute,wall.wSecond,wall.wMilliseconds,(unsigned long)GetCurrentProcessId());
+        completed=0;committed_bins=0;
+    }
+    first_sweep=false;
     snprintf(manifest_path,sizeof(manifest_path),"%s/%s.manifest.jsonl",metadata_directory,run_prefix);
     manifest=fopen(manifest_path,"wx");if(!manifest){log_message("ERROR creating manifest");goto cleanup;}
-    char stitched_path[512],stitched_name[512];snprintf(stitched_name,sizeof(stitched_name),"%s.sweep.psd.f32",run_prefix);
+    snprintf(stitched_name,sizeof(stitched_name),"%s.sweep.psd.f32",run_prefix);
     snprintf(stitched_path,sizeof(stitched_path),"%s/%s",directory,stitched_name);
     stitched=fopen(stitched_path,"wbx");if(!stitched){log_message("ERROR creating stitched PSD");goto cleanup;}
     cJSON *data_path_node=cJSON_CreateString(directory);
@@ -571,8 +620,9 @@ int main(int argc,char **argv) {
     cJSON_free(data_path_json);
     fprintf(manifest,"{\"type\":\"receiver\",\"serial\":\"%s\",\"rx_channel_index\":%u}\n",device_serial.serial,rx_channel_index);
     fflush(manifest);
-    for(uint64_t low=start_frequency_hz;low<stop_frequency_hz&&completed<limit;){
-        uint64_t high=next_boundary(low,completed),center=low+(high-low)/2,first_timestamp=0;
+    for(unsigned int seg_index=0;seg_index<segment_count()&&completed<limit;seg_index++){
+        if(stop_requested)break;
+        uint64_t low,high,center,first_timestamp=0;plan_segment(seg_index,&low,&high,&center);
         int gain=sweep_gain,actual_gain=0;double segment_start=seconds_now();
         char raw_name[512],psd_name[512];complete_segment=false;raw_created=psd_created=false;
         snprintf(raw_name,sizeof(raw_name),"%s_%03u_%" PRIu64 "_%" PRIu64 ".sc16q11",run_prefix,completed+1,low,high);
@@ -638,11 +688,29 @@ int main(int argc,char **argv) {
             log_message("ERROR writing manifest");goto cleanup;
         }
         committed_bins+=(high-low)/spectrum_grid_hz;
-        complete_segment=true;++completed;low=high;
+        complete_segment=true;++completed;
         log_message("Segment complete %.3f s; sweep progress %u/%u",seconds_now()-segment_start,completed,segment_count());
     }
-    result=EXIT_SUCCESS;
+    {   /* finalize this sweep so the next one can start on the still-open device */
+        bool sweep_ok=(completed==segment_count());
+        if(stitched){
+            if(fflush(stitched)||_chsize_s(_fileno(stitched),(__int64)(committed_bins*sizeof(float)))){log_message("ERROR finalizing stitched spectrum");sweep_ok=false;}
+            if(fclose(stitched))sweep_ok=false;
+            stitched=NULL;
+        }
+        if(manifest){
+            if(fprintf(manifest,"{\"type\":\"summary\",\"completed_segments\":%u,\"complete\":%s,\"success\":%s,\"elapsed_s\":%.6f}\n",completed,completed==segment_count()?"true":"false",sweep_ok?"true":"false",seconds_now())<0)sweep_ok=false;
+            if(fclose(manifest))sweep_ok=false;
+            manifest=NULL;
+        }
+        result=sweep_ok?EXIT_SUCCESS:EXIT_FAILURE;
+        log_message("%s sweep %u/%u output=%s",sweep_ok?"SWEEP DONE":"SWEEP FAILED",completed,segment_count(),directory);
+    }
+    if(!repeat||stop_requested)break;
+    }   /* end --repeat while */
 cleanup:
+    /* Reached here with files still open means a sweep aborted mid-way. */
+    if(stitched||manifest)result=EXIT_FAILURE;
     if(enabled&&dev)bladerf_enable_module(dev,channel,false);
     if(output)fclose(output);
     if(!complete_segment){if(raw_created)remove(raw_path);if(psd_created)remove(psd_path);}

@@ -24,3 +24,24 @@ __pycache__/
 /PIC/*.mp4
 
 /CLAUDE.md
+sdrline/CLAUDE.md
+
+# Проект живёт в sdrline/ — те же игноры под подкаталогом
+sdrline/build/
+sdrline/tools/compiler/
+sdrline/tools/vendor/
+sdrline/tools/innoextract/
+sdrline/tools/dotnet-sdk/
+sdrline/tools/sdrsharp-sdk/
+sdrline/tools/sdrsharp-source/
+sdrline/.venv/
+sdrline/logs/
+sdrline/swap/
+sdrline/sweep_*/
+sdrline/metadata/
+sdrline/nf_calibration.npz
+sdrline/nf_calibrations/
+
+# большие бинарники/данные — на всякий случай по размеру-типу
+*.npz
+*.zip

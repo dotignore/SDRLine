@@ -50,14 +50,27 @@ class SweepSpectrumTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Wrong IQ size'):
             select_sweep(self.data,self.meta,self.manifest)
 
-    def test_gap_and_overlap_are_rejected(self):
-        for delta in (-1000,1000):
-            with self.subTest(delta=delta):
-                rows=[dict(row) for row in self.segments]
-                rows[1]['start_hz']+=delta
-                self.write_manifest(self.manifest,rows)
-                with self.assertRaisesRegex(ValueError,'Gap, overlap'):
-                    load_sweep(self.data,self.meta,self.manifest)
+    def test_gap_between_segments_is_rejected(self):
+        rows=[dict(row) for row in self.segments]
+        rows[1]['start_hz']+=1000   # дыра: start выше края предыдущего сегмента
+        self.write_manifest(self.manifest,rows)
+        with self.assertRaisesRegex(ValueError,'Gap between segments'):
+            load_sweep(self.data,self.meta,self.manifest)
+
+    def test_overlapping_segments_are_blended_from_psd(self):
+        # Сегмент 2 заходит на 1 бин в сегмент 1 (РЧ-перекрытие) — должно блендиться из PSD,
+        # а не падать. Шаг < ширины в захвате даёт именно такие перекрывающиеся сегменты.
+        rows=[dict(row) for row in self.segments]
+        rows[1]['start_hz']=70_003_000           # перекрытие [70_003_000,70_004_000)
+        rows[1]['stop_hz']=70_008_000
+        rows[1]['psd_bins']=5
+        np.array([-100,-99,-98,-97,-96],dtype='<f4').tofile(self.data/rows[1]['psd_file'])
+        for row in rows: row.pop('iq_file',None)  # без IQ: только готовые PSD
+        self.write_manifest(self.manifest,rows)
+        sweep=load_sweep(self.data,self.meta,self.manifest)   # blend=True по умолчанию
+        self.assertTrue(sweep.blended)
+        self.assertEqual(len(sweep.power_db),8)               # общая сетка [start,stop)
+        self.assertFalse(np.isnan(sweep.power_db).any())
 
     def test_iq_reconstruction_preserves_each_tunings_frequency_direction(self):
         sweep=load_sweep(self.data,self.meta,recompute=True,blend=False)

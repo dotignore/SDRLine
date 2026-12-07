@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import nf_calibration_iq as workflow
-from nf_calibration import apply_matching_calibration, save_calibration
+import sdrline.nf_calibration_iq as workflow
+from sdrline.nf_calibration import apply_matching_calibration, save_calibration
 from test_nf_calibration import example_sweep
 
 

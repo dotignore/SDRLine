@@ -5,6 +5,7 @@
   "stop_frequency_hz": 1000000000,
   "first_segment_width_hz": 56000000,
   "segment_width_hz": 56000000,
+  "segment_step_hz": 48000000,
   "sample_rate_hz": 61400000,
   "analog_bandwidth_hz": 56000000,
   "rx_gain_db": 65,
@@ -26,6 +27,6 @@
   "fft_hop_samples": 32768,
   "spectrum_grid_hz": 1000,
   "save_raw_iq": false,
-  "output_root_directory": "C:/github/SDRLine/swap",
+  "output_root_directory": "C:/github/SDRLine/sdrline/swap",
   "output_directory_prefix": "sweep"
 }

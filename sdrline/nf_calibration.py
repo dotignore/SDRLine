@@ -14,6 +14,7 @@ import noise_methods
 CALIBRATION_FILE = Path(__file__).resolve().with_name('nf_calibration.npz')
 CALIBRATION_DIRECTORY = Path(__file__).resolve().with_name('nf_calibrations')
 CALIBRATION_VERSION = 1
+SPUR_THRESHOLD_DB = 6.0  # бин выше полки на столько в КАЖДОМ проходе = постоянный спур
 
 
 def _signature(spectrum):
@@ -54,6 +55,54 @@ def noise_profile(spectrum):
     if covered != len(psd) or not np.isfinite(profile).all():
         raise ValueError('Калибровка не покрывает весь спектр.')
     return profile
+
+
+def spur_frequencies(spectra, profiles, threshold_db=SPUR_THRESHOLD_DB):
+    """Собственные спуры приёмника (birdies), видимые с нагрузкой 50 Ом.
+
+    Это узкие пики, которые стоят выше шумовой полки в КАЖДОМ калибровочном
+    проходе. Выброс, попавший лишь в один проход, — случайный, он отбрасывается;
+    пик, присутствующий во всех проходах, — детерминированный, и его центральная
+    частота (МГц) возвращается для маскирования при просмотре эфира.
+    """
+    masks = []
+    frequency = None
+    for spectrum, profile in zip(spectra, profiles):
+        psd = np.asarray(spectrum.power_db, dtype=np.float64)
+        masks.append((psd - np.asarray(profile, dtype=np.float64)) > threshold_db)
+        if frequency is None:
+            frequency = np.asarray(spectrum.frequency_mhz, dtype=np.float64)
+    if not masks or frequency is None:
+        return np.empty(0, dtype=np.float64)
+    persistent = np.logical_and.reduce(masks)  # спур только если выше полки во всех проходах
+    frequencies = []
+    index = 0
+    count = len(persistent)
+    while index < count:
+        if persistent[index]:
+            end = index
+            while end + 1 < count and persistent[end + 1]:
+                end += 1
+            # Группу подряд идущих бинов сворачиваем в одну частоту — центр группы.
+            frequencies.append(0.5 * (frequency[index] + frequency[end]))
+            index = end + 1
+        else:
+            index += 1
+    return np.asarray(frequencies, dtype=np.float64)
+
+
+def read_spurs(path):
+    """Частоты спуров (МГц), сохранённые рядом с калибровкой; пусто, если их нет."""
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            if 'spur_mhz' not in data.files:
+                return np.empty(0, dtype=np.float64)
+            spurs = np.asarray(data['spur_mhz'], dtype=np.float64)
+    except (OSError, EOFError, zipfile.BadZipFile, KeyError, TypeError, ValueError):
+        return np.empty(0, dtype=np.float64)
+    spurs = spurs[np.isfinite(spurs)]
+    spurs.sort()
+    return spurs
 
 
 def _archive_path(signature, directory=None):
@@ -99,6 +148,7 @@ def archive_calibration(path, directory=None):
 
 def save_calibration(spectrum, path=CALIBRATION_FILE, *, additional_spectra=()):
     signature = _signature(spectrum)
+    spectra = [spectrum, *additional_spectra]
     profiles = [noise_profile(spectrum)]
     for other in additional_spectra:
         if (_signature(other) != signature
@@ -110,6 +160,8 @@ def save_calibration(spectrum, path=CALIBRATION_FILE, *, additional_spectra=()):
     # correction applied to all subsequent measurements.
     profile = np.median(np.stack(profiles), axis=0)
     reference = float(np.median(profile))
+    # Детерминированные спуры приёмника: пики выше полки во всех проходах.
+    spurs = spur_frequencies(spectra, profiles)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -119,7 +171,8 @@ def save_calibration(spectrum, path=CALIBRATION_FILE, *, additional_spectra=()):
             np.savez_compressed(stream, version=CALIBRATION_VERSION,
                                 signature=json.dumps(signature, sort_keys=True),
                                 frequency_mhz=np.asarray(spectrum.frequency_mhz, dtype=np.float64),
-                                noise_db=profile.astype(np.float32), reference_db=reference)
+                                noise_db=profile.astype(np.float32), reference_db=reference,
+                                spur_mhz=spurs.astype(np.float64))
         if path.resolve() == CALIBRATION_FILE.resolve():
             if path.exists():
                 archive_calibration(path)
