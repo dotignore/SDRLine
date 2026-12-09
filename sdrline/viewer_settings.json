@@ -18,7 +18,7 @@
   ],
   "merge_above_noise_db": 0.5,
   "minimum_signal_width_khz": 8.0,
-  "spectrum_height_ratio": 0.45925,
+  "spectrum_height_ratio": 0.367308,
   "table_font_size": 8,
   "peak_label_font_size": 8,
   "axis_font_size": 9,
@@ -114,5 +114,12 @@
   "spur_mask_tolerance_khz": 5.0,
   "peak_min_prominence_db": 1.0,
   "peak_side_offset_khz": 6.25,
-  "show_pass_layers": true
+  "show_pass_layers": true,
+  "blank_ranges_mhz": [
+    [
+      995.0,
+      1000.0
+    ]
+  ],
+  "iq_image_removal": false
 }

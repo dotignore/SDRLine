@@ -67,7 +67,9 @@ class PanelLayout:
         divider = top - self.ratio * (top - bottom)
         # Отступы в пикселях сохраняют место для подписей осей при любом размере окна.
         pixel_height = max(1, self.figure.bbox.height)
-        label_gap = 32 / pixel_height
+        # Зазор под осью спектра под числа частот, с запасом над разделителем-грипом,
+        # чтобы низ цифр не уходил под скролл.
+        label_gap = 50 / pixel_height
         checkbox_height = 24 / pixel_height
         separator_height = 14 / pixel_height
         self.spectrum_axes.set_position((0.07, divider + label_gap, 0.91,

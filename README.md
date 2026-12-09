@@ -118,6 +118,17 @@ a preview of the signal shape) with a dropdown of templates (built-in + your own
 
 *Accumulation mode: four complete sweeps overlaid on the same signal (~103 MHz), each rendered in its own colour (1–4). Every sweep is a full 70–1000 MHz scan stitched from 17 consecutive 56 MHz chunks captured one after another — not a stepped tuner that dwells on one frequency. Each sweep is a snapshot of the entire band at that moment in time; subsequent sweeps are layered on top without erasing the previous ones, building up a picture of signal stability and drift over time. The dashed line is the median noise floor from the latest sweep.*
 
+### Tuning chunks and overlap
+
+Each full sweep is stitched from consecutive 56 MHz tuning chunks taken with a 48 MHz step, so
+adjacent chunks share an 8 MHz RF overlap that is cross-faded to suppress filter-edge seams.
+A strip just below the noise-floor line marks every chunk with its number and boundaries; the
+overlap zones shared by neighbouring chunks are hatched.
+
+<img src="PIC/08.png" width="800">
+
+*Chunk strip under the spectrum: numbered tuning chunks (6–9) with their boundaries; the hatched bands are the 8 MHz RF overlap regions shared by adjacent chunks.*
+
 ## Detection
 
 <img src="PIC/03.png" width="800">

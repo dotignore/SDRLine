@@ -6,15 +6,22 @@ from pathlib import Path
 import tempfile
 import zipfile
 
+import logging
 import numpy as np
 from scipy.ndimage import uniform_filter1d
 
 import noise_methods
 
+log = logging.getLogger('nf_calibration')
+
 CALIBRATION_FILE = Path(__file__).resolve().with_name('nf_calibration.npz')
 CALIBRATION_DIRECTORY = Path(__file__).resolve().with_name('nf_calibrations')
 CALIBRATION_VERSION = 1
-SPUR_THRESHOLD_DB = 6.0  # бин выше полки на столько в КАЖДОМ проходе = постоянный спур
+SPUR_THRESHOLD_DB = 4.0  # бин выше полки на столько в КАЖДОМ проходе = постоянный спур (иголки ~4-5 дБ)
+SPUR_FLOOR_WIN_BINS = 601  # окно низко-перцентильного пола для детекции спуров (~600 кГц на сетке 1 кГц)
+SPUR_FLOOR_PCT = 20        # перцентиль пола: не задирается на плотных гребёнках, обнажает все зубцы
+SPUR_TOL_BINS = 2          # допуск дрожания зубца между проходами (±бин) перед сравнением проходов
+SPUR_MIN_FRACTION = 0.6    # спур засчитывается, если торчит хотя бы в этой доле проходов
 
 
 def _signature(spectrum):
@@ -23,8 +30,12 @@ def _signature(spectrum):
     channel = header.get('rx_channel_index')
     if not isinstance(serial, str) or not serial or channel is None:
         raise ValueError('В записи нет серийного номера приёмника и RX-канала: выполните новый захват.')
-    if spectrum.blended:
-        raise ValueError('Калибровка требует склейки без перекрытия.')
+    # Перекрытие сегментов (segment_step_hz < segment_width_hz в захвате) заставляет load_sweep
+    # всегда отдавать blended-спектр. Для каталога спуров и опорной полки это годится: спуры
+    # берутся по абсолютным частотам (frequency_mhz/power_db), а полка — скользящей медианой по
+    # всему диапазону (швы уже сглажены блендингом). Поэтому blended больше НЕ блокируем.
+    log.debug('_signature: serial=%s channel=%s blended=%s segments=%d',
+              serial, channel, getattr(spectrum, 'blended', None), len(spectrum.segments))
     keys = ('start_hz', 'stop_hz', 'sample_rate_hz', 'analog_bandwidth_hz',
             'fft_size', 'fft_hop', 'grid_hz', 'window', 'psd_unit')
     try:
@@ -44,7 +55,12 @@ def noise_profile(spectrum):
         raise ValueError('Некорректные данные шумового спектра.')
     profile = np.empty_like(psd)
     covered = 0
-    for part in spectrum.slices:
+    # blended-спектр (перекрытие сегментов) приходит с пустым slices — тогда считаем полку одной
+    # скользящей медианой по всему диапазону (швы уже сглажены, ступенек на стыках нет).
+    parts = spectrum.slices if spectrum.slices else (slice(0, len(psd)),)
+    log.debug('noise_profile: N=%d blocks=%d (blended=%s)',
+              len(psd), len(parts), getattr(spectrum, 'blended', None))
+    for part in parts:
         start, stop, stride = part.indices(len(psd))
         if stride != 1 or start != covered or stop <= start:
             raise ValueError('Некорректные границы блоков спектра.')
@@ -65,16 +81,37 @@ def spur_frequencies(spectra, profiles, threshold_db=SPUR_THRESHOLD_DB):
     пик, присутствующий во всех проходах, — детерминированный, и его центральная
     частота (МГц) возвращается для маскирования при просмотре эфира.
     """
+    # Пол для детекции спуров берём НЕ из profile (скользящее среднее — на плотных гребёнках, напр.
+    # 995-1000 МГц, оно задирается и прячет зубцы), а как НИЗКИЙ перцентиль в ШИРОКОМ окне: он не
+    # поднимается на комбах (зубцы = малая доля бинов окна) и обнажает ВСЕ зубцы. С нагрузкой 50 Ом
+    # реального эфира нет, поэтому всё, что торчит над этим полом во ВСЕХ проходах, — внутренний спур.
+    from scipy.ndimage import percentile_filter
     masks = []
     frequency = None
     for spectrum, profile in zip(spectra, profiles):
         psd = np.asarray(spectrum.power_db, dtype=np.float64)
-        masks.append((psd - np.asarray(profile, dtype=np.float64)) > threshold_db)
+        win = min(len(psd) - 1 + (len(psd) % 2), (SPUR_FLOOR_WIN_BINS | 1))
+        floor = percentile_filter(psd, SPUR_FLOOR_PCT, size=max(3, win), mode='nearest')
+        hot = (psd - floor) > threshold_db
+        # Зубцы плотных гребёнок «дрожат» на ±1-2 бина между проходами, поэтому перед сравнением
+        # проходов расширяем маску на ±SPUR_TOL_BINS — иначе строгое «во всех проходах» их теряет.
+        if SPUR_TOL_BINS > 0:
+            dil = hot.copy()
+            for shift in range(1, SPUR_TOL_BINS + 1):
+                dil[shift:] |= hot[:-shift]
+                dil[:-shift] |= hot[shift:]
+            hot = dil
+        masks.append(hot)
         if frequency is None:
             frequency = np.asarray(spectrum.frequency_mhz, dtype=np.float64)
     if not masks or frequency is None:
         return np.empty(0, dtype=np.float64)
-    persistent = np.logical_and.reduce(masks)  # спур только если выше полки во всех проходах
+    # Детерминированный спур — тот, что торчит НЕ обязательно во всех проходах (шум может на один
+    # проход увести зубец под порог), а в их БОЛЬШИНСТВЕ (>= SPUR_MIN_FRACTION). Случайную помеху
+    # одного прохода это по-прежнему отсекает, а дрожащий комб ловит целиком.
+    votes = np.sum(np.stack(masks), axis=0)
+    need = max(1, int(np.ceil(SPUR_MIN_FRACTION * len(masks))))
+    persistent = votes >= need
     frequencies = []
     index = 0
     count = len(persistent)
@@ -88,6 +125,8 @@ def spur_frequencies(spectra, profiles, threshold_db=SPUR_THRESHOLD_DB):
             index = end + 1
         else:
             index += 1
+    log.debug('spur_frequencies: passes=%d threshold=%.1f dB → persistent spurs=%d',
+              len(masks), threshold_db, len(frequencies))
     return np.asarray(frequencies, dtype=np.float64)
 
 
@@ -147,21 +186,24 @@ def archive_calibration(path, directory=None):
 
 
 def save_calibration(spectrum, path=CALIBRATION_FILE, *, additional_spectra=()):
+    log.info('save_calibration: НАЧАЛО (главный проход + %d доп.)', len(additional_spectra))
     signature = _signature(spectrum)
     spectra = [spectrum, *additional_spectra]
     profiles = [noise_profile(spectrum)]
-    for other in additional_spectra:
+    for i, other in enumerate(additional_spectra, start=2):
         if (_signature(other) != signature
                 or not np.array_equal(other.frequency_mhz, spectrum.frequency_mhz)):
             raise ValueError('Параметры или усиление отличаются между калибровочными проходами. '
                              'Предыдущая калибровка сохранена.')
         profiles.append(noise_profile(other))
+        log.debug('save_calibration: профиль прохода %d посчитан', i)
     # A transient interference during one pass must not become a permanent
     # correction applied to all subsequent measurements.
     profile = np.median(np.stack(profiles), axis=0)
     reference = float(np.median(profile))
     # Детерминированные спуры приёмника: пики выше полки во всех проходах.
     spurs = spur_frequencies(spectra, profiles)
+    log.info('save_calibration: опорный уровень=%.2f dBFS/Hz, спуров в каталоге=%d', reference, len(spurs))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -178,6 +220,7 @@ def save_calibration(spectrum, path=CALIBRATION_FILE, *, additional_spectra=()):
                 archive_calibration(path)
             archive_calibration(temporary)
         os.replace(temporary, path)
+        log.info('save_calibration: ЗАПИСАНО %s', path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

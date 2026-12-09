@@ -31,6 +31,14 @@ FIELDS = [
     ("minimum_signal_width_khz", "Мин. ширина сигнала, кГц", "float", (0, 100000)),
     ("spur_mask_enabled", "Маска спуров (50 Ом)", "bool", None),
     ("spur_mask_tolerance_khz", "Допуск маски спуров, кГц", "float", (0, 1000)),
+    ("narrow_spike_removal", "Гасить узкие спуры (иголки)", "bool", None),
+    ("narrow_spike_max_width_khz", "Макс. ширина спура, кГц", "float", (0.5, 100)),
+    ("narrow_spike_min_prom_db", "Порог спура над фоном, дБ", "float", (1, 60)),
+    ("blank_ranges_mhz", "Глушить диапазоны, МГц (995-1000)", "ranges", None),
+    ("iq_image_removal", "Гасить IQ-зеркала", "bool", None),
+    ("iq_image_min_rejection_db", "Зеркало слабее источника, дБ", "float", (6, 60)),
+    ("iq_image_source_min_db", "Искать у пиков выше фона, дБ", "float", (3, 60)),
+    ("iq_image_tolerance_khz", "Допуск зеркала, кГц", "float", (0.5, 100)),
     ("peak_min_prominence_db", "Prominence пика, дБ", "float", (0, 60)),
     ("peak_side_offset_khz", "Боковой отступ, кГц", "float", (0.1, 10000)),
     ("group", "Таблица / полоса показа", None, None),
@@ -73,10 +81,26 @@ def set_nested(settings, key, value):
     node[parts[-1]] = value
 
 
+def format_ranges(value):
+    """Список пар [lo,hi] → строка "995-1000, 1200-1210" для поля ввода."""
+    if not isinstance(value, (list, tuple)):
+        return ""
+    parts = []
+    for pair in value:
+        try:
+            parts.append(f"{float(pair[0]):g}-{float(pair[1]):g}")
+        except (TypeError, ValueError, IndexError):
+            continue
+    return ", ".join(parts)
+
+
 def coerce(kind, text):
     """Преобразовать строку поля в значение нужного типа или бросить ValueError."""
     if kind == "bool":
         return bool(text)
+    if kind == "ranges":
+        from viewer_config import parse_blank_ranges
+        return parse_blank_ranges(text)  # пустая строка = пустой список (глушения нет) — это ок
     if kind == "str":
         value = str(text).strip()
         if not value:
@@ -157,8 +181,15 @@ class SettingsForm:
             else:
                 line = tk.Frame(self.body, bg=BG)
                 line.pack(fill="x", padx=(16, 8), pady=1)
-                var = tk.StringVar(value=str(current) if kind == "str" else f"{current:g}")
-                entry = tk.Entry(line, textvariable=var, width=10, bg=ENTRY_BG, fg=FG,
+                if kind == "ranges":
+                    init = format_ranges(current)
+                elif kind == "str":
+                    init = str(current)
+                else:
+                    init = f"{current:g}"
+                var = tk.StringVar(value=init)
+                entry = tk.Entry(line, textvariable=var, width=18 if kind == "ranges" else 10,
+                                 bg=ENTRY_BG, fg=FG,
                                  insertbackground=FG, relief="flat", justify="right")
                 entry.pack(side="right")
                 tk.Label(line, text=label, bg=BG, fg=FG, anchor="w").pack(
@@ -185,7 +216,10 @@ class SettingsForm:
         ok, value = validate(kind, options, self.vars[key].get())
         if not ok:
             current = get_nested(self.settings, key)
-            self.vars[key].set(str(current) if kind == "str" else f"{current:g}")
+            if kind == "ranges":
+                self.vars[key].set(format_ranges(current))
+            else:
+                self.vars[key].set(str(current) if kind == "str" else f"{current:g}")
             return
         if value == get_nested(self.settings, key):
             return
@@ -199,6 +233,8 @@ class SettingsForm:
                 current = get_nested(self.settings, key)
                 if isinstance(var, self._tk.BooleanVar):
                     var.set(bool(current))
+                elif isinstance(current, (list, tuple)):
+                    var.set(format_ranges(current))
                 else:
                     var.set(str(current) if isinstance(current, str) else f"{current:g}")
         finally:

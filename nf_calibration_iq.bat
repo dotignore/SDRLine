@@ -20,50 +20,66 @@ rem  which is what gets measured and stored as the calibration reference.
 rem ============================================================================
 
 rem ============================================================================
-rem  STEP-BY-STEP RUN PROCEDURE (debug one instruction at a time)
+rem  LOGGING
 rem ----------------------------------------------------------------------------
-rem  To run instructions one by one, temporarily put the stub "goto :stub"
-rem  right AFTER the step you want (after its "if errorlevel 1 ..." line).
-rem  The stub halts execution at that point without touching the rest.
-rem  Step checked -> move "goto :stub" down to the next step.
-rem  When everything is verified -> remove "goto :stub" completely.
-rem
-rem  Step order and where to put the stub:
-rem    Step 1  check_bladerf.ps1      -> goto :stub after line 1 (bladeRF check)
-rem    Step 2  build.ps1             -> goto :stub after line 2 (build)
-rem    Step 3  python -m venv .venv  -> goto :stub after the .venv creation block
-rem    Step 4  pip install -r ...    -> goto :stub after the numpy/scipy install block
-rem    Step 5  nf_calibration_iq.py  -> goto :stub after the calibration run line
-rem
-rem  Example to check only Step 1:
-rem      powershell.exe ... check_bladerf.ps1
-rem      if errorlevel 1 goto failed
-rem      goto :stub              ^<-- temporary stub, the rest will not run
+rem  Everything (each bat step, the full capture_iq.exe output of every pass,
+rem  every python block and full tracebacks) is written to logs\nf_calibration.log.
+rem  The old log is DELETED here at start; NFCAL_APPEND=1 tells the python step to
+rem  append to this freshly-cleared file instead of truncating it again.
 rem ============================================================================
+set "LOG=%APP%\logs\nf_calibration.log"
+set "STEP=%TEMP%\nfcal_step_%RANDOM%%RANDOM%.txt"
+if not exist "%APP%\logs" mkdir "%APP%\logs"
+if exist "%LOG%" del /q "%LOG%"
+>  "%LOG%" echo === nf_calibration_iq.bat  %DATE% %TIME% ===
+set "NFCAL_APPEND=1"
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%APP%\check_bladerf.ps1"
-if errorlevel 1 goto failed
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%APP%\build.ps1"
-if errorlevel 1 goto failed
+rem --- Step 1: bladeRF present? ---
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%APP%\check_bladerf.ps1" > "%STEP%" 2>&1
+set "RC=%errorlevel%"
+type "%STEP%"
+>> "%LOG%" echo --- STEP bladeRF check (rc=%RC%) ---
+type "%STEP%" >> "%LOG%"
+if not "%RC%"=="0" goto failed
+
+rem --- Step 2: build capture_iq.exe ---
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%APP%\build.ps1" > "%STEP%" 2>&1
+set "RC=%errorlevel%"
+type "%STEP%"
+>> "%LOG%" echo --- STEP build (rc=%RC%) ---
+type "%STEP%" >> "%LOG%"
+if not "%RC%"=="0" goto failed
+
+rem --- Step 3: python venv ---
 if not exist ".venv\Scripts\python.exe" (
-    python -m venv --system-site-packages .venv
-    if errorlevel 1 goto failed
+    python -m venv --system-site-packages .venv > "%STEP%" 2>&1
+    type "%STEP%"
+    >> "%LOG%" echo --- STEP create venv ---
+    type "%STEP%" >> "%LOG%"
+    if not exist ".venv\Scripts\python.exe" goto failed
 )
+
+rem --- Step 4: numpy/scipy present? ---
 ".venv\Scripts\python.exe" -c "import numpy, scipy" >nul 2>&1
 if errorlevel 1 (
-    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
-    if errorlevel 1 goto failed
+    ".venv\Scripts\python.exe" -m pip install -r requirements.txt > "%STEP%" 2>&1
+    type "%STEP%"
+    >> "%LOG%" echo --- STEP pip install -r requirements.txt ---
+    type "%STEP%" >> "%LOG%"
 )
-".venv\Scripts\python.exe" "%APP%\nf_calibration_iq.py"
-if errorlevel 1 goto failed
-exit /b 0
 
-:stub
-echo [STUB] Stopped at stub. Previous steps completed.
-pause
+rem --- Step 5: calibration (python logs every block + full capture output itself) ---
+>> "%LOG%" echo --- STEP nf_calibration_iq.py ---
+".venv\Scripts\python.exe" "%APP%\nf_calibration_iq.py"
+set "RC=%errorlevel%"
+if exist "%STEP%" del /q "%STEP%"
+if not "%RC%"=="0" goto failed
+echo Full log: "%LOG%"
 exit /b 0
 
 :failed
+if exist "%STEP%" del /q "%STEP%"
 echo Calibration failed. Previous calibration was not replaced.
+echo Full log: "%LOG%"
 pause
 exit /b 1

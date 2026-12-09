@@ -12,6 +12,18 @@ DEFAULTS = {
     "minimum_signal_width_khz": 8.0,
     "spur_mask_enabled": True,          # глушить пики на частотах спуров из калибровки 50 Ом
     "spur_mask_tolerance_khz": 5.0,     # допуск совпадения частоты пика со спуром
+    "narrow_spike_removal": True,       # гасить узкие спуры-иголки (birdie тактов/USB, DC/LO)
+    "narrow_spike_max_width_khz": 6.0,  # макс. ширина спура (шире — это сигнал, не трогаем)
+    "narrow_spike_min_prom_db": 4.0,    # на сколько дБ спур торчит над локальной медианой (иголки ~4-5 дБ)
+    # Ручное глушение «плохих» диапазонов (как exclude-range в SDR#): список пар [от_МГц, до_МГц].
+    # На отображении линия/слои в этих полосах прижимаются к полу. Для известных внутренних
+    # артефактов у края развёртки (напр. 995-1000 МГц), которые каталог спуров ловит плохо.
+    "blank_ranges_mhz": [],
+    # Подавление IQ-зеркал: образ сигнала f лежит на 2*центр_сегмента - f и слабее оригинала.
+    "iq_image_removal": False,            # по умолчанию выкл (на 50 Ом зеркал нет; включать с антенной)
+    "iq_image_min_rejection_db": 20.0,    # образ должен быть слабее источника не меньше чем на столько
+    "iq_image_source_min_db": 12.0,       # искать зеркала только у пиков выше фона на столько
+    "iq_image_tolerance_khz": 5.0,        # допуск совпадения частоты образа
     "peak_min_prominence_db": 1.0,
     "peak_side_offset_khz": 6.25,
     "signatures": [],
@@ -59,8 +71,40 @@ def parse_bandwidth_rules(value):
     return sorted(rules, key=lambda r: r["width_khz"])
 
 
+def parse_blank_ranges(value):
+    """Список пар [от_МГц, до_МГц] для глушения. Принимает список пар ИЛИ строку
+    "995-1000, 1200-1210". Невалидные пары отбрасываются; результат — отсортированный список
+    [lo, hi] с 0 <= lo < hi."""
+    pairs = []
+    if isinstance(value, str):
+        items = []
+        for chunk in value.replace(";", ",").split(","):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            parts = chunk.replace("..", "-").split("-")
+            if len(parts) == 2:
+                items.append(parts)
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return []
+    for entry in items:
+        try:
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                lo, hi = float(entry[0]), float(entry[1])
+            else:
+                lo, hi = float(entry[0]), float(entry[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(lo) and math.isfinite(hi) and 0 <= lo < hi:
+            pairs.append([lo, hi])
+    return sorted(pairs)
+
+
 def load_settings(path):
     settings = dict(DEFAULTS)
+    settings["blank_ranges_mhz"] = list(DEFAULTS["blank_ranges_mhz"])
     settings["signal_bandwidths_khz"] = list(DEFAULTS["signal_bandwidths_khz"])
     settings["signal_band_rules"] = parse_bandwidth_rules(settings["signal_bandwidths_khz"])
     settings["show_parameters"] = dict(DEFAULTS["show_parameters"])
@@ -94,11 +138,29 @@ def load_settings(path):
                 settings[key] = value
         elif key in ("show_peak_labels", "show_signal_table", "show_median",
                      "show_threshold", "show_merge", "show_signal_fill", "show_persistence",
-                     "show_pass_layers", "spur_mask_enabled"):
+                     "show_pass_layers", "spur_mask_enabled", "narrow_spike_removal",
+                     "iq_image_removal"):
             if isinstance(value, bool):
                 settings[key] = value
         elif key == "spur_mask_tolerance_khz":
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1000:
+                settings[key] = float(value)
+        elif key == "narrow_spike_max_width_khz":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 100:
+                settings[key] = float(value)
+        elif key == "narrow_spike_min_prom_db":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= 60:
+                settings[key] = float(value)
+        elif key == "blank_ranges_mhz":
+            settings[key] = parse_blank_ranges(value)
+        elif key == "iq_image_min_rejection_db":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 6 <= value <= 60:
+                settings[key] = float(value)
+        elif key == "iq_image_source_min_db":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 3 <= value <= 60:
+                settings[key] = float(value)
+        elif key == "iq_image_tolerance_khz":
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 100:
                 settings[key] = float(value)
         elif key == "persistence_passes":
             if isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= 50:

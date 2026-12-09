@@ -27,6 +27,7 @@
   "fft_hop_samples": 32768,
   "spectrum_grid_hz": 1000,
   "save_raw_iq": false,
+  "correct_iq": false,
   "output_root_directory": "C:/github/SDRLine/sdrline/swap",
   "output_directory_prefix": "sweep"
 }

@@ -92,6 +92,13 @@ PCT_FLOOR = 3                  # перцентиль полки: низ шум�
 PCT_WIN_HZ = 1_000_000         # окно перцентиля (> ширины сигналов, но узкое, чтобы ловить плечи-шолдеры стыков ~1-2 МГц)
 PCT_SMOOTH_HZ = 200_000        # лёгкое сглаживание полки
 FLOOR_CLAMP_SLACK_DB = 0.0     # кламп ровно на полку: ниже полки шума сигнала быть не может (p3=низ дорожки → штатный шум и так выше)
+# Доводка швов: в зонах РЧ-перехлёста соседних чанков остаётся плечо-горб полки (~0.5-1 дБ,
+# остаток кроссфейда краёв фильтра). Вычитаем ТОЛЬКО избыток полки над интерполяцией чистого
+# пола по краям зоны (оценка по НИЗКОМУ перцентилю p5 — узкие сигналы не задирают), сглаженно
+# и с тейпером к 0 на краях → пол выравнивается, а сигналы смещаются вместе с полом (не теряются).
+SEAM_FLOOR_PCT = 5             # перцентиль оценки полки в зоне перехлёста (между несущими)
+SEAM_PAD_HZ = 2_000_000        # поля по обе стороны зоны (якоря «чистого» пола + тейпер)
+SEAM_WIN_HZ = 600_000          # окно перцентиля/сглаживания коррекции
 
 
 def vline_segments(peaks, noise_db):
@@ -281,6 +288,120 @@ def align_spectrum_to_floor(spectrum_db, step_hz, segment_edges, ref0):
     return out.astype(np.float32)
 
 
+def flatten_seam_overlaps(layer, overlap_ranges, step_hz, ref0):
+    """Доводка швов: в каждой зоне РЧ-перехлёста [b0,b1] вычесть сглаженный избыток полки
+    над интерполяцией чистого пола по краям. Избыток берётся по НИЗКОМУ перцентилю (p5),
+    поэтому узкие сигналы его не задирают; коррекция вычитается из ВСЕХ точек зоны (пол и сигналы
+    смещаются вместе → сигналы не теряются, их SNR над полом сохраняется). Тейпер к 0 на краях
+    зоны не даёт создать новые ступеньки. Возвращает float32."""
+    if not overlap_ranges:
+        return np.asarray(layer, dtype=np.float32)
+    from scipy.ndimage import percentile_filter, uniform_filter1d
+    out = np.asarray(layer, dtype=np.float64).copy()
+    n_total = len(out)
+    pad = max(1, int(round(SEAM_PAD_HZ / step_hz)))
+    win = max(3, int(round(SEAM_WIN_HZ / step_hz)) | 1)
+    sm = max(1, int(round(SEAM_WIN_HZ / step_hz)))
+    ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(pad) / pad))   # raised-cosine тейпер
+    for b0, b1 in overlap_ranges:
+        a = max(0, b0 - pad)
+        z = min(n_total, b1 + pad)
+        seg = out[a:z]
+        n = len(seg)
+        if n < 2 * pad + 5:
+            continue
+        ww = min(win, n if n % 2 else n - 1)
+        lf = percentile_filter(seg, SEAM_FLOOR_PCT, size=ww, mode='nearest')
+        left = np.median(lf[:pad])
+        right = np.median(lf[-pad:])
+        target = np.linspace(left, right, n)          # «чистый» пол по краям зоны
+        excess = uniform_filter1d(np.maximum(lf - target, 0.0),
+                                  size=min(sm, n), mode='nearest')
+        taper = np.ones(n)
+        taper[:pad] = ramp
+        taper[-pad:] = ramp[::-1]
+        seg -= excess * taper
+    np.maximum(out, ref0, out=out)
+    return out.astype(np.float32)
+
+
+def remove_narrow_spikes(line, step_hz, max_width_khz, min_prom_db):
+    """Погасить УЗКИЕ спуры-иголки (внутренние birdie приёмника: гармоники тактов/USB,
+    остаточные DC/LO). Спур — пик ШИРИНОЙ <= max_width_khz, торчащий выше локальной медианы
+    на > min_prom_db. Такие заменяем локальной медианой (гаснут), а более ШИРОКИЕ пики
+    (реальные сигналы) не трогаем. IQ-коррекция (в C-захвате) birdie не убирает — это не
+    зеркала; здесь чистим их на уровне отображения. Возвращает float32.
+
+    Детекция (detect_peaks, курсор, spectrum.power_db) работает на исходном psd — не искажаем."""
+    from scipy.ndimage import median_filter
+    data = np.asarray(line, dtype=np.float64)
+    khz = step_hz / 1000.0
+    if max_width_khz <= 0 or min_prom_db <= 0 or khz <= 0:
+        return data.astype(np.float32)
+    max_w = max(1, int(round(max_width_khz / khz)))         # макс. ширина спура в бинах
+    win = max(3, (int(round(max_width_khz * 3 / khz)) | 1))  # окно медианы (шире спура)
+    med = median_filter(data, size=min(win, len(data)), mode='nearest')
+    out = data.copy()
+    idx = np.flatnonzero((data - med) > min_prom_db)
+    if idx.size:
+        for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+            if len(run) <= max_w:                            # узкий пик — гасим до медианы
+                out[run] = med[run]
+    return out.astype(np.float32)
+
+
+def suppress_iq_images(line, freq, seg_centers_mhz, min_rejection_db, source_min_db,
+                       tol_khz, half_width_mhz=28.0):
+    """Погасить IQ-ЗЕРКАЛА (образы реальных сигналов из-за IQ-дисбаланса приёмника).
+
+    Образ сигнала на частоте f из сегмента с центром гетеродина f_c лежит на 2*f_c - f и ВСЕГДА
+    СЛАБЕЕ оригинала (подавление зеркала у приёмника обычно 20-50 дБ). Ищем сильные пики-источники;
+    для каждого считаем зеркальную частоту по центрам сегментов; если там есть пик, который слабее
+    источника не меньше чем на min_rejection_db (т.е. это тусклая копия, а не самостоятельный
+    сигнал) — прижимаем его к локальному полу. Реальные сигналы (сравнимой силы) не трогаем.
+
+    Только отображение; детекция/курсор работают на исходном psd. Возвращает float32."""
+    data = np.asarray(line, dtype=np.float64)
+    n = len(data)
+    if n < 8 or not len(seg_centers_mhz) or min_rejection_db <= 0 or tol_khz <= 0:
+        return data.astype(np.float32)
+    khz = (float(freq[1]) - float(freq[0])) * 1000.0
+    if khz <= 0:
+        return data.astype(np.float32)
+    tol = max(1, int(round(tol_khz / khz)))
+    from scipy.ndimage import median_filter, maximum_filter
+    win = min(81, n if n % 2 else n - 1)
+    med = median_filter(data, size=max(3, win), mode='nearest')
+    local_max = data == maximum_filter(data, size=2 * tol + 1, mode='nearest')
+    sources = np.flatnonzero(local_max & ((data - med) > source_min_db))
+    centers = np.sort(np.asarray(seg_centers_mhz, dtype=float))
+    f0, f1 = float(freq[0]), float(freq[-1])
+    out = data.copy()
+    for i in sources:
+        f = float(freq[i])
+        source_level = data[i]
+        for fc in centers:
+            if abs(f - fc) > half_width_mhz:        # источник не в этом сегменте
+                continue
+            f_img = 2.0 * fc - f
+            if f_img <= f0 or f_img >= f1:
+                continue
+            j = int(np.searchsorted(freq, f_img))
+            a = max(0, j - tol)
+            b = min(n, j + tol + 1)
+            k = a + int(np.argmax(data[a:b]))
+            image_level = data[k]
+            # образ должен ТОРЧАТЬ над полом (это пик) и быть СЛАБЕЕ источника на min_rejection_db
+            if (image_level - med[k]) > 2.0 and (source_level - image_level) >= min_rejection_db:
+                lo = max(0, k - tol)
+                hi = min(n - 1, k + tol)
+                aa = max(lo - 1, 0)
+                bb = min(hi + 1, n - 1)
+                out[lo:hi + 1] = np.interp(freq[lo:hi + 1], (freq[aa], freq[bb]),
+                                           (med[aa], med[bb]))
+    return out.astype(np.float32)
+
+
 def attach_full_event_logging(fig, ax):
     """Логировать АБСОЛЮТНО ВСЕ события графика в logs/view_iq.log.
 
@@ -404,13 +525,13 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     if settings["display_band"]["enabled"]:
         limits = (settings["display_band"]["from_mhz"],
                   settings["display_band"]["to_mhz"])
-    ax.set(xlim=limits, xlabel="Частота, МГц",
-           ylabel="dBFS/Гц")
+    ax.set(xlim=limits, xlabel="", ylabel="dBFS/Гц")
     ax.xaxis.label.set_size(settings["axis_font_size"])
     ax.yaxis.label.set_size(settings["axis_font_size"])
-    ax.xaxis.set_label_coords(0.995, 0.025)
-    ax.xaxis.label.set_horizontalalignment("right")
-    ax.xaxis.label.set_verticalalignment("bottom")
+    # Штатное размещение подписи «Частота, МГц» — по центру под делениями оси, в зазоре
+    # label_gap (32px), который PanelLayout оставляет под графиком. Раньше её принудительно
+    # ставили внутрь области (set_label_coords 0.995/0.025) → она наезжала на спектр.
+    ax.xaxis.labelpad = 2
     ax.grid(color=GRID_COLOR, alpha=0.55, linewidth=0.6)
     startup.end("Создание окна и осей спектра")
     startup.begin("Расчет скользящей медианы")
@@ -440,6 +561,48 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
             return None
         return [int(np.searchsorted(freq, b)) for b in starts]
     segment_edges = _segment_edge_bins()
+
+    def _segment_centers_mhz():
+        """Центры гетеродина сегментов (МГц) — вокруг них лежат IQ-зеркала (2*fc - f)."""
+        segs = getattr(spectrum, "segments", None) if spectrum is not None else None
+        if segs:
+            out = []
+            for s in segs:
+                if s.get("center_hz") is not None:
+                    out.append(float(s["center_hz"]) / 1e6)
+                else:
+                    out.append((float(s["start_hz"]) + float(s["stop_hz"])) / 2e6)
+            return out
+        starts = getattr(spectrum, "segment_starts_mhz", None) if spectrum is not None else None
+        if starts is not None and len(starts):
+            return [float(s) + 28.0 for s in starts]   # центр = старт + ширина/2 (56/2)
+        return []
+    segment_centers = _segment_centers_mhz()
+
+    def _overlap_ranges():
+        """Зоны РЧ-перехлёста соседних чанков в бинах [b0,b1] — для доводки швов.
+        Из точных start/stop (spectrum.segments) либо из начал + эвристика ширины (шаг+8 МГц)."""
+        spans = None
+        segs = getattr(spectrum, "segments", None) if spectrum is not None else None
+        if segs:
+            spans = sorted((s["start_hz"] / 1e6, s["stop_hz"] / 1e6) for s in segs)
+        else:
+            starts = getattr(spectrum, "segment_starts_mhz", None) if spectrum is not None else None
+            if starts is not None and len(starts):
+                starts = sorted(float(s) for s in starts)
+                step = (starts[1] - starts[0]) if len(starts) > 1 else 0.0
+                spans = [(s, s + step + 8.0) for s in starts]
+        if not spans:
+            return []
+        ranges = []
+        for (s0, e0), (s1, e1) in zip(spans[:-1], spans[1:]):
+            if e0 > s1:                            # перехлёст [s1, e0]
+                b0 = int(np.searchsorted(freq, s1))
+                b1 = int(np.searchsorted(freq, e0))
+                if b1 > b0:
+                    ranges.append((b0, b1))
+        return ranges
+    overlap_ranges = _overlap_ranges()
     startup.begin("Нормализация полки шума (30 МГц + 2 МГц)")
     raw_psd = np.array(psd, dtype=np.float32)  # исходный held для рисования линии (шум ниже полки)
     psd, _noise_ref, _masked = normalize_noise_floor(psd, step_hz, segment_edges)
@@ -476,6 +639,34 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
             blanked += 1
         return blanked
 
+    def apply_blank_ranges(target_psd):
+        """Ручное глушение «плохих» полос (exclude-range как в SDR#): в каждой паре [lo,hi] из
+        настройки blank_ranges_mhz прижимаем линию к полу — линейная интерполяция между краями
+        полосы. Для известных внутренних артефактов у края развёртки (напр. 995-1000 МГц), которые
+        каталог спуров ловит плохо. Детекция/курсор работают на исходном psd — не искажаем."""
+        ranges = settings.get("blank_ranges_mhz") or []
+        if not ranges:
+            return 0
+        count = len(freq)
+        done = 0
+        for pair in ranges:
+            try:
+                r0, r1 = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            lo = int(np.searchsorted(freq, r0, "left"))
+            hi = int(np.searchsorted(freq, r1, "right")) - 1
+            if hi < lo:
+                continue
+            a = max(lo - 1, 0)
+            b = min(hi + 1, count - 1)
+            if b <= a:
+                continue
+            target_psd[lo:hi + 1] = np.interp(freq[lo:hi + 1], (freq[a], freq[b]),
+                                              (target_psd[a], target_psd[b]))
+            done += 1
+        return done
+
     _blanked = apply_spur_blanking(psd)
     if _blanked:
         if spectrum is not None:
@@ -508,7 +699,18 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         уйти ниже пола. ВАЖНО: только для рисования линии; детекция (detect_peaks), значения по
         курсору и spectrum.power_db работают на нормализованном psd — реальные dBFS/Гц целы."""
         line = align_spectrum_to_floor(arr, step_hz, segment_edges, ref0)
+        line = flatten_seam_overlaps(line, overlap_ranges, step_hz, ref0)
+        if settings.get("narrow_spike_removal", True):
+            line = remove_narrow_spikes(line, step_hz,
+                                        float(settings.get("narrow_spike_max_width_khz", 6.0)),
+                                        float(settings.get("narrow_spike_min_prom_db", 6.0)))
         apply_spur_blanking(line)
+        apply_blank_ranges(line)
+        if settings.get("iq_image_removal", False):
+            line = suppress_iq_images(line, freq, segment_centers,
+                                      float(settings.get("iq_image_min_rejection_db", 20.0)),
+                                      float(settings.get("iq_image_source_min_db", 12.0)),
+                                      float(settings.get("iq_image_tolerance_khz", 5.0)))
         return line
 
     # Линию рисуем из ИСХОДНОГО held (raw_psd), а не из клампованного psd — чтобы шум был виден
@@ -567,7 +769,18 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
             # полом/горбами/стыками (выравнивает их), шум центрируется симметрично, провалы-
             # артефакты срезаются. Сигналы (в т.ч. слабые непрерывные) целы.
             layer = align_spectrum_to_floor(raw[i], step_hz, segment_edges, ref0)
+            layer = flatten_seam_overlaps(layer, overlap_ranges, step_hz, ref0)
+            if settings.get("narrow_spike_removal", True):
+                layer = remove_narrow_spikes(layer, step_hz,
+                                             float(settings.get("narrow_spike_max_width_khz", 6.0)),
+                                             float(settings.get("narrow_spike_min_prom_db", 6.0)))
             apply_spur_blanking(layer)  # те же каталогизированные спуры сглаживаем и на слоях
+            apply_blank_ranges(layer)   # и ручные полосы глушения (blank_ranges_mhz)
+            if settings.get("iq_image_removal", False):
+                layer = suppress_iq_images(layer, freq, segment_centers,
+                                           float(settings.get("iq_image_min_rejection_db", 20.0)),
+                                           float(settings.get("iq_image_source_min_db", 12.0)),
+                                           float(settings.get("iq_image_tolerance_khz", 5.0)))
             norm[i] = layer
         return labels, norm
 
@@ -720,6 +933,71 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
     fig.signature_bands = []
     draw_signature_bands()
 
+    def _segment_spans_mhz():
+        """Список (начало, конец) каждого чанка в МГц, по возрастанию начала.
+        Из spectrum.segments (точные start/stop) либо из segment_starts_mhz (конец
+        оцениваем как шаг + типичное РЧ-перекрытие 8 МГц)."""
+        segs = getattr(spectrum, "segments", None) if spectrum is not None else None
+        if segs:
+            spans = sorted((s["start_hz"] / 1e6, s["stop_hz"] / 1e6) for s in segs)
+            return spans
+        starts = getattr(spectrum, "segment_starts_mhz", None) if spectrum is not None else None
+        if starts is not None and len(starts):
+            starts = sorted(float(s) for s in starts)
+            step = (starts[1] - starts[0]) if len(starts) > 1 else (float(freq[-1]) - starts[0])
+            width = step + 8.0  # эвристика перекрытия, если точных концов нет
+            return [(s, min(s + width, float(freq[-1]))) for s in starts]
+        return None
+
+    def draw_segment_chunks():
+        """Полоса чанков под оранжевой линией полки (над подписями частот): границы и
+        НОМЕРА сегментов перестройки, зоны РЧ-перекрытия — лёгкая редкая штриховка."""
+        from matplotlib.patches import Rectangle
+        for artist in getattr(fig, "segment_chunk_artists", []):
+            try:
+                artist.remove()
+            except Exception:  # noqa: BLE001
+                pass
+        fig.segment_chunk_artists = []
+        if not bool(settings.get("show_segment_chunks", True)):
+            return
+        spans = _segment_spans_mhz()
+        if not spans:
+            return
+        trans = ax.get_xaxis_transform()          # x — данные (МГц), y — доля высоты осей
+        top = 0.060                               # верх полосы (ниже оранжевой линии ref0)
+        left, right = sorted(ax.get_xlim())
+        artists = []
+        # Зоны перекрытия соседних чанков — редкая светлая штриховка.
+        for (s0, e0), (s1, e1) in zip(spans[:-1], spans[1:]):
+            if e0 > s1:                           # есть перекрытие [s1, e0]
+                r = Rectangle((s1, 0.0), e0 - s1, top, transform=trans,
+                              facecolor="none", edgecolor="#8fd0ff", hatch="////",
+                              lw=0.0, alpha=0.35, zorder=4.0, clip_on=True)
+                ax.add_patch(r)
+                artists.append(r)
+        # Границы и номера чанков. Номер — по центру ВИДИМОЙ части чанка, чтобы был виден и
+        # при зуме внутрь сегмента (иначе центр всего чанка уходит за кадр).
+        for i, (s, e) in enumerate(spans):
+            ln, = ax.plot([s, s], [0.0, top], transform=trans, color="#5a7190",
+                          lw=0.8, zorder=5.0, clip_on=True)
+            artists.append(ln)
+            vis_lo, vis_hi = max(s, left), min(e, right)
+            if vis_hi > vis_lo:
+                t = ax.text((vis_lo + vis_hi) / 2.0, top / 2.0, str(i + 1), transform=trans,
+                            ha="center", va="center", fontsize=7, color="#aebfd2",
+                            zorder=6.0, clip_on=True)
+                artists.append(t)
+        last = spans[-1][1]                        # закрывающая граница справа
+        ln, = ax.plot([last, last], [0.0, top], transform=trans, color="#5a7190",
+                      lw=0.8, zorder=5.0, clip_on=True)
+        artists.append(ln)
+        fig.segment_chunk_artists = artists
+
+    fig.segment_chunk_artists = []
+    draw_segment_chunks()
+    ax.callbacks.connect('xlim_changed', lambda _ax: draw_segment_chunks())
+
     def _update_markers_to_xlim(axes_obj=None):
         """Обновить маркеры/линии пиков по текущему видимому диапазону."""
         left, right = sorted(ax.get_xlim())
@@ -845,6 +1123,23 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
         for key in keys:
             fig.panel_layout.set_setting(key, settings[key])
 
+    # Ключи, влияющие только на ОТОБРАЖАЕМУЮ линию и слои проходов (не на детекцию): при их
+    # смене хватает пересчёта линии/слоёв, без перепоиска пиков и сброса zoom.
+    _DISPLAY_LAYER_KEYS = {"narrow_spike_removal", "narrow_spike_max_width_khz",
+                           "narrow_spike_min_prom_db", "blank_ranges_mhz",
+                           "iq_image_removal", "iq_image_min_rejection_db",
+                           "iq_image_source_min_db", "iq_image_tolerance_khz"}
+
+    def _recompute_display_layers():
+        xlim, ylim = ax.get_xlim(), ax.get_ylim()
+        fig.spectrum_display.power = _flatten_line_for_display(raw_psd, _noise_ref)
+        fig.spectrum_display.update()
+        fig._pass_layers = _load_pass_layers()
+        draw_pass_layers()
+        ax.set_xlim(xlim)
+        ax.set_ylim(ylim)
+        fig.canvas.draw_idle()
+
     def on_settings_change(key, value):
         if key is None:  # Сброс к значениям по умолчанию.
             startup.message("Настройки: СБРОС к значениям по умолчанию")
@@ -858,6 +1153,11 @@ def create_figure(path, iq=None, clipping=None, *, spectrum=None):
             startup.message(f"Настройка изменена: {key} = {value}")
             save_settings_keys([key])
             _apply_visibility()
+        elif key in _DISPLAY_LAYER_KEYS:
+            # Гашение узких спуров: пересчитать линию/слои, без перепоиска пиков и zoom.
+            startup.message(f"Настройка изменена: {key} = {value}")
+            save_settings_keys([key])
+            _recompute_display_layers()
         else:
             startup.message(f"Настройка изменена: {key} = {value}")
             save_settings_keys([key.split(".")[0]])

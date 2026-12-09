@@ -52,6 +52,7 @@ static unsigned int fft_size;
 static unsigned int fft_hop_samples;
 static unsigned int spectrum_grid_hz;
 static bool save_raw_iq;
+static bool correct_iq;   /* убрать DC и рассогласование I/Q (центр чанка + зеркала), как Airspy HF+ */
 static const char *output_root_directory;
 static const char *output_directory_prefix;
 
@@ -104,6 +105,7 @@ static const config_setting config_settings[]={
     {"fft_hop_samples", CFG_U32, &fft_hop_samples},
     {"spectrum_grid_hz", CFG_U32, &spectrum_grid_hz},
     {"save_raw_iq", CFG_BOOL, &save_raw_iq},
+    {"correct_iq", CFG_BOOL, &correct_iq},
     {"output_root_directory", CFG_TEXT, &output_root_directory},
     {"output_directory_prefix", CFG_TEXT, &output_directory_prefix},
 
@@ -354,10 +356,40 @@ static int write_spectrum(const char *path,const int16_t *iq,uint64_t count,
         window[i]=0.5-0.5*cos(2*3.14159265358979323846*i/fft_size);
         sum_window_squared+=window[i]*window[i];
     }
+    /* IQ-коррекция (как Airspy HF+): по всему сегменту (стационарен) оцениваем DC-смещение
+     * и рассогласование амплитуды/фазы I/Q, затем применяем при построении окон Welch в
+     * double. Убирает спайк в ЦЕНТРЕ чанка (DC/LO-утечка) и ЗЕРКАЛЬНЫЕ образы. Коррекция
+     * power-preserving к 1-му порядку (I*=1+a, Q*=1-a) → калибровка мощности PSD сохраняется.
+     * Формула per-sample как у Airspy: I'=(1+a)(Ic+p*Qc), Q'=(1-a)(Qc+p*Ic). */
+    double iq_mI=0,iq_mQ=0,iq_p=0,iq_a=0;
+    if(correct_iq&&count>0){
+        double sI=0,sQ=0;
+        for(uint64_t i=0;i<count;i++){sI+=iq[2*i];sQ+=iq[2*i+1];}
+        iq_mI=sI/(double)count;iq_mQ=sQ/(double)count;
+        double pI2=0,pQ2=0,pIQ=0;
+        for(uint64_t i=0;i<count;i++){
+            double I=iq[2*i]-iq_mI,Q=iq[2*i+1]-iq_mQ;
+            pI2+=I*I;pQ2+=Q*Q;pIQ+=I*Q;
+        }
+        double denom=pI2+pQ2;
+        if(denom>0){
+            iq_p=-pIQ/denom;                 /* фаза: убрать корреляцию I·Q */
+            iq_a=(pQ2-pI2)/(2.0*denom);      /* амплитуда: уравнять мощности I,Q */
+            if(iq_p>0.2)iq_p=0.2;else if(iq_p<-0.2)iq_p=-0.2;   /* страховочный кламп */
+            if(iq_a>0.2)iq_a=0.2;else if(iq_a<-0.2)iq_a=-0.2;
+        }
+        log_message("IQ-correct: DC=(%.1f,%.1f) phase=%.5f amp=%.5f",iq_mI,iq_mQ,iq_p,iq_a);
+    }
     for(uint64_t offset=0;offset+fft_size<=count;offset+=fft_hop_samples){
         for(unsigned int i=0;i<fft_size;i++){
-            work[i].re=iq[2*(offset+i)]*(window[i]/2048.0);
-            work[i].im=iq[2*(offset+i)+1]*(window[i]/2048.0);
+            double I=iq[2*(offset+i)],Q=iq[2*(offset+i)+1];
+            if(correct_iq){
+                double Ic=I-iq_mI,Qc=Q-iq_mQ;
+                I=(1.0+iq_a)*(Ic+iq_p*Qc);
+                Q=(1.0-iq_a)*(Qc+iq_p*Ic);
+            }
+            work[i].re=I*(window[i]/2048.0);
+            work[i].im=Q*(window[i]/2048.0);
         }
         fft(work,fft_size);
         for(unsigned int i=0;i<fft_size;i++)power[i]+=work[i].re*work[i].re+work[i].im*work[i].im;
